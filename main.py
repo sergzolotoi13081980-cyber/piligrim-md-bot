@@ -1,31 +1,32 @@
 
 import os
+import asyncio
 import logging
+from threading import Thread
+from flask import Flask
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     ContextTypes, filters
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = 1249282549
-
 logging.basicConfig(level=logging.INFO)
 
-TEXTS = {
-    "ru": {
-        "welcome": "Добро пожаловать в PILIGRIM MD! ✈️",
-        "trips": "Наш каталог поездок пока наполняется. Скоро здесь появятся маршруты по Молдове, Румынии, Приднестровью и Украине.",
-        "book": "Напишите, какую поездку вы хотите заказать, и менеджер свяжется с вами.",
-        "contact": "Свяжитесь с менеджером PILIGRIM MD."
-    },
-    "ro": {
-        "welcome": "Bun venit la PILIGRIM MD! ✈️",
-        "trips": "Catalogul excursiilor este în curs de pregătire. În curând vor apărea trasee prin Moldova, România, Transnistria și Ucraina.",
-        "book": "Scrieți ce excursie doriți să rezervați, iar managerul vă va contacta.",
-        "contact": "Contactați managerul PILIGRIM MD."
-    }
-}
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = 1249282549
+
+web = Flask(__name__)
+
+@web.route("/")
+def home():
+    return "PILIGRIM MD Bot is running!"
+
+@web.route("/health")
+def health():
+    return "OK", 200
+
+def run_web():
+    web.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
 
 def menu(lang):
     if lang == "ro":
@@ -44,7 +45,8 @@ def menu(lang):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["lang"] = "ru"
     await update.message.reply_text(
-        TEXTS["ru"]["welcome"], reply_markup=menu("ru")
+        "Добро пожаловать в PILIGRIM MD! ✈️",
+        reply_markup=menu("ru")
     )
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -56,46 +58,73 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lang = "ro"
         context.user_data["lang"] = lang
         await update.message.reply_text(
-            TEXTS["ro"]["welcome"], reply_markup=menu("ro")
+            "Bun venit la PILIGRIM MD! ✈️",
+            reply_markup=menu("ro")
         )
     elif msg == "🇷🇺 Русский":
         lang = "ru"
         context.user_data["lang"] = lang
         await update.message.reply_text(
-            TEXTS["ru"]["welcome"], reply_markup=menu("ru")
+            "Добро пожаловать в PILIGRIM MD! ✈️",
+            reply_markup=menu("ru")
         )
     elif msg in ("🌍 Поездки", "🌍 Excursii"):
-        await update.message.reply_text(TEXTS[lang]["trips"])
+        answer = (
+            "Catalogul excursiilor este în curs de pregătire."
+            if lang == "ro" else
+            "Каталог поездок пока наполняется. Скоро здесь появятся маршруты по Молдове, Румынии, Приднестровью и Украине."
+        )
+        await update.message.reply_text(answer)
     elif msg in ("📝 Бронирование", "📝 Rezervare"):
-        await update.message.reply_text(TEXTS[lang]["book"])
+        answer = (
+            "Scrieți ce excursie doriți să rezervați."
+            if lang == "ro" else
+            "Напишите, какую поездку хотите заказать. Менеджер свяжется с вами."
+        )
+        await update.message.reply_text(answer)
     elif msg in ("📞 Контакты", "📞 Contact"):
-        await update.message.reply_text(TEXTS[lang]["contact"])
+        answer = (
+            "Contactați managerul PILIGRIM MD."
+            if lang == "ro" else
+            "Свяжитесь с менеджером PILIGRIM MD."
+        )
+        await update.message.reply_text(answer)
     elif msg == "🔐 Администратор":
         if user_id == ADMIN_ID:
             await update.message.reply_text(
-                "Панель администратора PILIGRIM MD доступна. "
-                "Следующий этап — управление поездками и заявками."
+                "Панель администратора PILIGRIM MD. Добро пожаловать!"
             )
         else:
             await update.message.reply_text("Доступ запрещён.")
     else:
         if user_id == ADMIN_ID:
-            await update.message.reply_text(
-                "Сообщение получено. Администратор может обработать его."
-            )
+            await update.message.reply_text("Сообщение получено.")
         else:
             await update.message.reply_text(
                 "Спасибо! Ваша заявка получена. Менеджер свяжется с вами."
             )
 
-def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в настройках сервера")
-
+async def run_bot():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle))
-    app.run_polling()
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle)
+    )
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+
+async def main():
+    await run_bot()
 
 if __name__ == "__main__":
-    main()
+    Thread(target=run_web, daemon=True).start()
+    asyncio.run(main())
