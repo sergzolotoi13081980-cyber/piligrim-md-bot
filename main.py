@@ -52,6 +52,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     msg = update.message.text
+    logging.info("ADMIN CHECK: user_id=%s, ADMIN_ID=%s", user_id, ADMIN_ID)
     lang = context.user_data.get("lang", "ru")
 
     if msg == "🇷🇴 Română":
