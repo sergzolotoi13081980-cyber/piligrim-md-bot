@@ -13,7 +13,7 @@ from telegram.ext import (
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = 1249282549
+ADMIN_ID = 1240282549
 
 web = Flask(__name__)
 
