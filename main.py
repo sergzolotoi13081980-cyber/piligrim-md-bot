@@ -202,6 +202,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=user_menu()
         )
         return
+logging.info("ADMIN CHECK: user_id=%s ADMIN_ID=%s", user_id, ADMIN_ID)
 
     if msg in ("🔐 Администратор", "/admin"):
         if user_id == ADMIN_ID:
