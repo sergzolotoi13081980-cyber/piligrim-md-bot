@@ -51,7 +51,8 @@ def user_menu():
             ["🌍 Поездки", "🇷🇴 Română"],
             ["📞 Контакты", "🔐 Администратор"]
         ],
-        resize_keyboard=True
+        resize_keyboard=True,
+        is_persistent=True
     )
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
