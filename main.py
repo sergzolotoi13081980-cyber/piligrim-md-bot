@@ -14,6 +14,7 @@ from telegram import (
 from telegram.ext import (
     Application,
     CommandHandler,
+    CallbackQueryHandler,
     MessageHandler,
     ContextTypes,
     filters,
@@ -123,11 +124,21 @@ def social_menu():
 
 
 def call_menu(lang="ru"):
-    """Кнопка прямого вызова номера PILIGRIM MD."""
+    """Показывает контакт компании; звонок запускается из карточки контакта."""
     label = "📞 Sunați la PILIGRIM MD" if lang == "ro" else "📞 Позвонить в PILIGRIM MD"
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton(label, url="tel:+373062110100")
+        InlineKeyboardButton(label, callback_data="show_company_contact")
     ]])
+
+
+async def show_company_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await context.bot.send_contact(
+        chat_id=query.message.chat_id,
+        phone_number="+373062110100",
+        first_name="PILIGRIM MD",
+    )
 
 
 # -------------------- СТАРТ --------------------
@@ -495,6 +506,7 @@ def main():
     application = Application.builder().token(TOKEN).build()
 
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CallbackQueryHandler(show_company_contact, pattern="^show_company_contact$"))
     application.add_handler(CommandHandler("admin", handle_text))
 
     application.add_handler(
