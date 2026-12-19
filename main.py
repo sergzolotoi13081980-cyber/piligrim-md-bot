@@ -122,6 +122,14 @@ def social_menu():
     ])
 
 
+def call_menu(lang="ru"):
+    """Кнопка прямого вызова номера PILIGRIM MD."""
+    label = "📞 Sunați la PILIGRIM MD" if lang == "ro" else "📞 Позвонить в PILIGRIM MD"
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(label, url="tel:+373062110100")
+    ]])
+
+
 # -------------------- СТАРТ --------------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -132,6 +140,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Добро пожаловать в PILIGRIM MD! ✈️\n\n"
         "Путешествия, экскурсии и незабываемые впечатления!",
         reply_markup=user_menu("ru"),
+    )
+    await update.message.reply_text(
+        "Свяжитесь с нами одним нажатием:",
+        reply_markup=call_menu("ru"),
     )
 
 
@@ -390,9 +402,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Контакты
     if msg in ("📞 Контакты", "📞 Contacte"):
+        lang = context.user_data.get("lang", "ru")
+        if lang == "ro":
+            contact_text = (
+                "📞 PILIGRIM MD\n"
+                "Pentru excursii și rezervări, contactați-ne apăsând butonul de mai jos."
+            )
+        else:
+            contact_text = (
+                "📞 PILIGRIM MD\n"
+                "По вопросам поездок и бронирования нажмите кнопку ниже, чтобы позвонить нам."
+            )
         await update.message.reply_text(
-            "📞 PILIGRIM MD\n"
-            "По вопросам поездок и бронирования свяжитесь с нами."
+            contact_text,
+            reply_markup=call_menu(lang),
         )
         return
 
