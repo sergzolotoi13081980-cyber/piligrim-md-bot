@@ -161,6 +161,10 @@ async def send_welcome(update, context, with_call=True):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_drafts(context)
     context.user_data.setdefault("lang", "ru")
+    if context.args and context.args[0] in ("news_ru", "news_ro"):
+        context.user_data["lang"] = context.args[0][-2:]
+        await news_prompt(update, context)
+        return
     await send_welcome(update, context)
 
 async def change_language(update, context):
@@ -771,14 +775,118 @@ async def portal_decision(update, context):
     await query.edit_message_text(result)
 
 
+
+_news_task = None
+
+
+async def growth(op, **payload):
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc("piligrim_growth", {"op": op, "payload": payload}).execute().data
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+async def news_prompt(update, context):
+    if update.effective_chat.type != "private":
+        return
+    lang = context.user_data.get("lang", "ru")
+    ro = lang == "ro"
+    text = ("Primești mesaje de la PILIGRIM MD despre excursiile noi. Alege o destinație. Te poți dezabona cu /unsubscribe."
+            if ro else "Присылать сообщения от PILIGRIM MD о новых поездках? Выберите направление. Отписка в любой момент через /unsubscribe.")
+    buttons = [[InlineKeyboardButton("Toate destinațiile" if ro else "Все направления", callback_data=f"news_{lang}_all")]]
+    try:
+        def countries():
+            return create_client(SUPABASE_URL, SUPABASE_KEY).table("trips").select("country").eq("is_published", True).execute().data or []
+        rows = await asyncio.to_thread(countries)
+        for c in sorted({(r.get("country") or "").strip() for r in rows})[:30]:
+            if c and len(c.encode()) <= 50 and c != "all":
+                buttons.append([InlineKeyboardButton(c, callback_data=f"news_{lang}_{c}")])
+    except Exception:
+        pass
+    buttons.append([InlineKeyboardButton("Dezabonare" if ro else "Отписаться", callback_data=f"stopnews_{lang}")])
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def news_answer(update, context):
+    q = update.callback_query
+    if update.effective_chat.type != "private" or update.effective_chat.id != update.effective_user.id:
+        await q.answer()
+        return
+    await q.answer()
+    parts = q.data.split("_", 2)
+    ro = parts[1] == "ro"
+    try:
+        if parts[0] == "stopnews":
+            await growth("cancel", chat=update.effective_chat.id)
+            result = "Dezabonare reușită." if ro else "Вы отписались от уведомлений."
+        else:
+            region = "" if parts[2] == "all" else parts[2]
+            ok = await growth("subscribe", chat=update.effective_chat.id, lang=parts[1], region=region)
+            if not ok:
+                result = "Abonări suspendate." if ro else "Подписка временно приостановлена."
+            else:
+                result = ("Abonare activă · " if ro else "Подписка оформлена · ") + (region or ("toate destinațiile" if ro else "все направления")) + "\n/subscribe · /unsubscribe"
+        await q.edit_message_text(result)
+    except Exception:
+        await q.message.reply_text("Повторите позже / Încercați mai târziu.")
+
+
+async def news_cancel(update, context):
+    if update.effective_chat.type == "private":
+        await growth("cancel", chat=update.effective_chat.id)
+        await update.message.reply_text("Подписка отключена. / Abonamentul a fost oprit.")
+
+
+async def news_loop(bot):
+    from telegram.error import Forbidden, RetryAfter
+    ready = False
+    while True:
+        try:
+            if not ready:
+                await growth("hello", username=bot.username)
+                ready = True
+            row = await growth("next")
+            if not row:
+                await asyncio.sleep(45)
+                continue
+            ro = row["lang"] == "ro"
+            title = (row.get("title_ro") if ro else None) or row["title_ru"]
+            msg = ("Excursie nouă" if ro else "Новая поездка") + " · PILIGRIM MD\n" + title[:240] + "\n" + str(row["departure_date"]) + "\n" + str(row["price"]) + " " + (row.get("currency") or "MDL")
+            link = f"https://piligrim-md.ratedabode64.chatgpt.site/?trip={row['trip']}&lang={row['lang']}&src=telegram"
+            kb = [[InlineKeyboardButton("Vezi excursia" if ro else "Посмотреть поездку", url=link)],
+                  [InlineKeyboardButton("Dezabonare" if ro else "Отписаться", callback_data="stopnews_" + row["lang"])]]
+            try:
+                await bot.send_message(chat_id=row["chat"], text=msg, reply_markup=InlineKeyboardMarkup(kb))
+            except Forbidden:
+                await growth("cancel", chat=row["chat"])
+            else:
+                await growth("ack", chat=row["chat"], trip=row["trip"])
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            raise
+        except RetryAfter as err:
+            delay = err.retry_after
+            await asyncio.sleep((delay.total_seconds() if hasattr(delay, "total_seconds") else delay) + 1)
+        except Exception as exc:
+            logger.warning("News queue unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(60)
+
+
 async def booking_start(application):
-    global _booking_task, _booking_lock, _portal_task
+    global _booking_task, _booking_lock, _portal_task, _news_task
     _booking_lock = asyncio.Lock()
+    _news_task = asyncio.create_task(news_loop(application.bot))
     _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
 
 
 async def booking_stop(application):
+    if _news_task:
+        _news_task.cancel()
+        await asyncio.gather(_news_task, return_exceptions=True)
     if _portal_task:
         _portal_task.cancel()
         await asyncio.gather(_portal_task, return_exceptions=True)
@@ -830,6 +938,9 @@ def main():
                    .post_init(booking_start).post_shutdown(booking_stop).build())
     application.add_handler(CallbackQueryHandler(portal_decision, pattern=r"^portal_(approve|reject)_[a-f0-9-]{36}$"))
     application.add_handler(CallbackQueryHandler(booking_decision, pattern=r"^book_(confirm|reject)_\d+$"))
+    application.add_handler(CommandHandler("subscribe", news_prompt))
+    application.add_handler(CommandHandler("unsubscribe", news_cancel))
+    application.add_handler(CallbackQueryHandler(news_answer, pattern=r"^(news_(ru|ro)_.+|stopnews_(ru|ro))$"))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin_panel))
     application.add_handler(CallbackQueryHandler(show_company_contact, pattern=r"^show_company_contact$"))
