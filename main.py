@@ -161,6 +161,20 @@ async def send_welcome(update, context, with_call=True):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_drafts(context)
     context.user_data.setdefault("lang", "ru")
+    if context.args and context.args[0].startswith("seat_"):
+        if update.effective_chat.type != "private":
+            return
+        try:
+            from uuid import UUID
+            token = str(UUID(context.args[0][5:]))
+            linked = await booking_rpc("connect", token=token, chat=update.effective_chat.id)
+        except Exception:
+            linked = False
+        await update.message.reply_text(
+            "Уведомления о местах подключены. / Notificările privind locurile sunt activate."
+            if linked else "Создайте новую ссылку в профиле. / Generați un link nou în profil."
+        )
+        return
     if context.args and context.args[0] in ("news_ru", "news_ro"):
         context.user_data["lang"] = context.args[0][-2:]
         await news_prompt(update, context)
@@ -659,7 +673,7 @@ def booking_text(item):
         f"👤 {item['customer_name']} ({item['language'].upper()})\n"
         f"📞 {item['phone']}\n"
         f"👥 Мест: {item['passengers']}{total}\n\n"
-        "До подтверждения места остаются свободными. "
+        f"Номера мест: {', '.join(map(str, item.get('numbers') or []))}\n"
         "Сообщите клиенту решение по телефону."
     )
 
@@ -682,11 +696,64 @@ async def deliver_booking(bot):
     return True
 
 
+def receipt_mail(address, text):
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = os.environ["SMTP_FROM"]
+    msg["To"] = address
+    msg["Subject"] = "PILIGRIM MD · Бронирование / Rezervare"
+    msg.set_content(text)
+    port = int(os.getenv("SMTP_PORT", "465"))
+    cls = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    opts = {"context": ssl.create_default_context()} if port == 465 else {}
+    with cls(os.environ["SMTP_HOST"], port, timeout=15, **opts) as smtp:
+        if port != 465:
+            smtp.starttls(context=ssl.create_default_context())
+        smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+        smtp.send_message(msg, to_addrs=[address])
+
+
+async def send_receipt(bot):
+    data = await booking_rpc("receipt")
+    if not data:
+        return False
+    t = data["trip"]
+    ro = data["language"] == "ro"
+    title = (data.get("title_ro") if ro else None) or t["title"]
+    when = ".".join(t["date"].split("-")[::-1]) + " " + (t.get("time") or "")[:5]
+    seats = ", ".join(map(str, data["numbers"]))
+    label = "Locuri alocate automat" if ro else "Пассажирские места назначены автоматически"
+    state = ("Rezervare confirmată" if ro else "Бронь подтверждена") if data["status"] == "confirmed" else (
+        "Cererea a fost înregistrată și așteaptă confirmarea administratorului." if ro else
+        "Заявка зарегистрирована и ожидает подтверждения администратора.")
+    text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{label}: № {seats}\n{state}"
+    channel = "failed"
+    if data.get("chat"):
+        try:
+            await bot.send_message(chat_id=data["chat"], text=text, disable_web_page_preview=True)
+            channel = "telegram"
+        except Exception:
+            pass
+    if channel == "failed" and data.get("email"):
+        try:
+            await asyncio.to_thread(receipt_mail, data["email"], text)
+            channel = "email"
+        except KeyError:
+            channel = "unconfigured"
+        except Exception:
+            pass
+    await booking_rpc("delivery", attempt=data["attempt"], channel=channel)
+    return True
+
+
 async def booking_loop(bot):
     while True:
         try:
             sent = await deliver_booking(bot)
-            await asyncio.sleep(2 if sent else 30)
+            delivered = await send_receipt(bot)
+            await asyncio.sleep(1 if sent or delivered else 6)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
