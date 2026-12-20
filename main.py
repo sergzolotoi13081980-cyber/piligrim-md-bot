@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import math
 from pathlib import Path
@@ -91,13 +92,31 @@ def social_menu():
     ])
 
 def call_menu(lang="ru"):
-    label = "📞 Sunați la PILIGRIM MD" if lang == "ro" else "📞 Позвонить в PILIGRIM MD"
-    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data="show_company_contact")]])
+    """Контакты PILIGRIM MD. Гостевую ссылку задаём в Render."""
+    ro = lang == "ro"
+    buttons = [
+        InlineKeyboardButton(
+            "📞 Sunați" if ro else "📞 Позвонить",
+            callback_data="show_company_contact",
+        )
+    ]
+    invite = os.getenv("PILIGRIM_SITE_URL", "").strip()
+    if re.fullmatch(
+        r"https://piligrim-md\.ratedabode64\.chatgpt\.site/invite#[0-9a-f]{64}",
+        invite,
+    ):
+        buttons.append(
+            InlineKeyboardButton(
+                "🌐 Site-ul nostru" if ro else "🌐 Наш сайт",
+                url=invite,
+            )
+        )
+    return InlineKeyboardMarkup([buttons])
 
 async def show_company_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await context.bot.send_contact(chat_id=query.message.chat_id, phone_number="+373062110100", first_name="PILIGRIM MD")
+    await context.bot.send_contact(chat_id=query.message.chat_id, phone_number="+37362110100", first_name="PILIGRIM MD")
 
 def clear_trip(context):
     for key in ("adding_trip", "trip_data", "trip_step"):
@@ -134,7 +153,7 @@ async def send_welcome(update, context, with_call=True):
     if not sent_logo:
         await update.message.reply_text(greeting, reply_markup=user_menu(lang))
     if with_call:
-        text = "Contactați-ne:" if lang == "ro" else "Свяжитесь с нами одним нажатием:"
+        text = "📞 PILIGRIM MD · +373 621 10 100"
         await update.message.reply_text(text, reply_markup=call_menu(lang))
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -592,8 +611,8 @@ async def handle_text(update, context):
         return
     if msg in ("📞 Контакты", "📞 Contacte"):
         await update.message.reply_text(
-            "📞 PILIGRIM MD\nPentru excursii și rezervări, contactați-ne apăsând butonul de mai jos." if lang == "ro" else
-            "📞 PILIGRIM MD\nПо вопросам поездок и бронирования нажмите кнопку ниже, чтобы позвонить нам.",
+            "📞 PILIGRIM MD · +373 621 10 100\nInformații și rezervări" if lang == "ro" else
+            "📞 PILIGRIM MD · +373 621 10 100\nИнформация о поездках и бронирование",
             reply_markup=call_menu(lang),
         )
         return
@@ -601,6 +620,8 @@ async def handle_text(update, context):
 
 # -------------------- ЗАПУСК --------------------
 def main():
+    if len(call_menu().inline_keyboard[0]) < 2:
+        logger.warning("Проверьте PILIGRIM_SITE_URL в Render. Кнопка сайта скрыта.")
     Thread(target=run_web, daemon=True).start()
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
