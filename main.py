@@ -1,3 +1,5 @@
+import asyncio
+from decimal import Decimal
 import os
 import re
 import logging
@@ -618,12 +620,131 @@ async def handle_text(update, context):
         return
     await update.message.reply_text("Alegeți o opțiune din meniu." if lang == "ro" else "Выберите нужный пункт меню.", reply_markup=user_menu(lang))
 
+# -------------------- ЗАЯВКИ С САЙТА --------------------
+BOOKING_PANEL = "https://piligrim-md.ratedabode64.chatgpt.site/admin#orders"
+_booking_task = None
+_booking_client = None
+
+
+async def booking_rpc(op, **payload):
+    # Последовательный доступ к отдельному клиенту из фонового потока.
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc(
+            "piligrim_bookings", {"op": op, "payload": payload}
+        ).execute().data
+
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+def booking_text(item):
+    t = item["trip_snapshot"]
+    date = ".".join(str(t["date"]).split("-")[::-1])
+    time = str(t.get("time") or "")[:5]
+    total = ""
+    if t.get("price") is not None:
+        amount = Decimal(str(t["price"])) * item["passengers"]
+        total = f"\n💰 Итого: {amount:.2f} {t.get('currency') or 'MDL'}"
+    return (
+        f"📩 Заявка с сайта №{item['id']}\n"
+        f"🌍 {str(t['title'])[:300]}\n"
+        f"📅 {date} {time}\n"
+        f"👤 {item['customer_name']} ({item['language'].upper()})\n"
+        f"📞 {item['phone']}\n"
+        f"👥 Мест: {item['passengers']}{total}\n\n"
+        "До подтверждения места остаются свободными. "
+        "Сообщите клиенту решение по телефону."
+    )
+
+
+async def deliver_booking(bot):
+    item = await booking_rpc("claim")
+    if not item:
+        return False
+    number = item["id"]
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Подтвердить", callback_data=f"book_confirm_{number}"),
+         InlineKeyboardButton("❌ Отклонить", callback_data=f"book_reject_{number}")],
+        [InlineKeyboardButton("Открыть заявки", url=BOOKING_PANEL)],
+    ])
+    await bot.send_message(
+        chat_id=ADMIN_ID, text=booking_text(item), reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+    await booking_rpc("sent", id=number, lease_id=item["lease_id"])
+    return True
+
+
+async def booking_loop(bot):
+    while True:
+        try:
+            sent = await deliver_booking(bot)
+            await asyncio.sleep(2 if sent else 30)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Не отправлять имена, телефоны, URL с токеном или ключи в логи.
+            logger.warning("Не удалось обработать очередь бронирований (%s). Повтор через минуту.", type(exc).__name__)
+            await asyncio.sleep(60)
+
+
+async def booking_start(application):
+    global _booking_task, _booking_lock
+    _booking_lock = asyncio.Lock()
+    _booking_task = asyncio.create_task(booking_loop(application.bot))
+
+
+async def booking_stop(application):
+    if _booking_task:
+        _booking_task.cancel()
+        await asyncio.gather(_booking_task, return_exceptions=True)
+
+
+async def booking_decision(update, context):
+    query = update.callback_query
+    if query.from_user.id != ADMIN_ID or getattr(query.message, "chat_id", None) != ADMIN_ID:
+        await query.answer("Доступ запрещён.", show_alert=True)
+        return
+    _, action, number = query.data.split("_")
+    await query.answer()
+    try:
+        result = await booking_rpc(action, id=int(number))
+    except Exception:
+        await query.message.reply_text("Не удалось проверить статус. Проверьте заявку в панели сайта.")
+        return
+    if not isinstance(result, dict) or "status" not in result:
+        text = {
+            "seats": "Недостаточно мест. Заявка осталась на рассмотрении.",
+            "closed": "Поездка скрыта или уже началась.",
+            "changed": "Условия поездки изменились. Согласуйте с клиентом новую заявку.",
+            "missing": "Заявка не найдена.",
+        }.get(str(result), "Проверьте заявку в панели сайта.")
+        await query.message.reply_text(text)
+        return
+    status = {
+        "confirmed": "✅ Подтверждена",
+        "rejected": "❌ Отклонена",
+        "cancelled": "Отменена",
+    }.get(result["status"], "Проверьте в панели")
+    prefix = "" if result.get("changed") else "Уже обработана. "
+    await query.edit_message_text(
+        text=f"{query.message.text}\n\n{prefix}{status}",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Открыть заявки", url=BOOKING_PANEL)]]),
+        disable_web_page_preview=True,
+    )
+
+
 # -------------------- ЗАПУСК --------------------
 def main():
     if len(call_menu().inline_keyboard[0]) < 2:
         logger.warning("Проверьте PILIGRIM_SITE_URL в Render. Кнопка сайта скрыта.")
     Thread(target=run_web, daemon=True).start()
-    application = Application.builder().token(TOKEN).build()
+    application = (Application.builder().token(TOKEN)
+                   .post_init(booking_start).post_shutdown(booking_stop).build())
+    application.add_handler(CallbackQueryHandler(booking_decision, pattern=r"^book_(confirm|reject)_\d+$"))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin_panel))
     application.add_handler(CallbackQueryHandler(show_company_contact, pattern=r"^show_company_contact$"))
