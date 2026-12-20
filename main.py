@@ -691,13 +691,97 @@ async def booking_loop(bot):
             await asyncio.sleep(60)
 
 
+
+_portal_task = None
+
+
+async def portal_rpc(op, **payload):
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc(
+            "piligrim_portal", {"op": op, "payload": payload}
+        ).execute().data
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+async def deliver_portal(bot):
+    event = await portal_rpc("take")
+    if not event:
+        return False
+    data, key = event["data"], event["id"]
+    url = "https://piligrim-md.ratedabode64.chatgpt.site/admin"
+    rows = []
+    if event["kind"] == "profile":
+        lines = [
+            "Новая регистрация PILIGRIM MD",
+            f"{data['first']} {data['last']}", data["phone"], data.get("email", ""),
+            f"Связь · {data.get('contactMethod', 'phone')} {data.get('contactValue', '')}",
+        ]
+        rows.append([
+            InlineKeyboardButton("Подтвердить", callback_data="portal_approve_" + key),
+            InlineKeyboardButton("Отклонить", callback_data="portal_reject_" + key),
+        ])
+        url += "#members"
+    else:
+        lines = [
+            "Предложение маршрута PILIGRIM MD", data["name"], data["phone"],
+            data["country"], data["destination"], data.get("date", ""),
+            f"Человек · {data['people']}", data.get("notes", ""),
+        ]
+        if data.get("budget") is not None:
+            lines.append(f"Бюджет · {data['budget']} {data['currency']}")
+        url += "#routeInbox"
+    rows.append([InlineKeyboardButton("Открыть панель", url=url)])
+    await bot.send_message(chat_id=ADMIN_ID, text="\n".join(filter(None, lines)),
+                           reply_markup=InlineKeyboardMarkup(rows), disable_web_page_preview=True)
+    await portal_rpc("sent", event=key)
+    return True
+
+
+async def portal_loop(bot):
+    while True:
+        try:
+            sent = await deliver_portal(bot)
+            await asyncio.sleep(2 if sent else 30)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Ошибка очереди сайта (%s)", type(exc).__name__)
+            await asyncio.sleep(60)
+
+
+async def portal_decision(update, context):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID or getattr(query.message, "chat_id", None) != ADMIN_ID:
+        await query.answer("Нет доступа", show_alert=True)
+        return
+    _, op, event = query.data.split("_", 2)
+    try:
+        ok = await portal_rpc(op, event=event)
+    except Exception:
+        await query.answer("Проверьте статус на сайте.", show_alert=True)
+        return
+    result = "Профиль подтверждён" if op == "approve" else "Регистрация отклонена"
+    if not ok:
+        result = "Заявка уже обработана или заменена"
+    await query.answer(result)
+    await query.edit_message_text(result)
+
+
 async def booking_start(application):
-    global _booking_task, _booking_lock
+    global _booking_task, _booking_lock, _portal_task
     _booking_lock = asyncio.Lock()
+    _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
 
 
 async def booking_stop(application):
+    if _portal_task:
+        _portal_task.cancel()
+        await asyncio.gather(_portal_task, return_exceptions=True)
     if _booking_task:
         _booking_task.cancel()
         await asyncio.gather(_booking_task, return_exceptions=True)
@@ -744,6 +828,7 @@ def main():
     Thread(target=run_web, daemon=True).start()
     application = (Application.builder().token(TOKEN)
                    .post_init(booking_start).post_shutdown(booking_stop).build())
+    application.add_handler(CallbackQueryHandler(portal_decision, pattern=r"^portal_(approve|reject)_[a-f0-9-]{36}$"))
     application.add_handler(CallbackQueryHandler(booking_decision, pattern=r"^book_(confirm|reject)_\d+$"))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin_panel))
