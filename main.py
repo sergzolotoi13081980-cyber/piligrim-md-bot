@@ -413,7 +413,7 @@ async def ask_trip_question(update, context):
         "Введите дату поездки в формате ГГГГ-ММ-ДД:",
         "Введите время отправления в формате ЧЧ:ММ:",
         "💰 Выберите валюту поездки:",
-        "Введите цену:", "Введите количество свободных мест:",
+        "Введите цену:", "Введите количество свободных мест или отправьте «-» для 50 мест.",
         "Отправьте фотографию поездки или напишите «Пропустить».",
     ]
     step = context.user_data["trip_step"]
@@ -492,7 +492,7 @@ async def handle_trip_text(update, context, msg):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError()
             elif step == TRIP_SEATS_STEP:
-                value = int(msg)
+                value = 50 if msg.strip() == "-" else int(msg)
                 if value < 0:
                     raise ValueError()
             if not msg:
@@ -728,6 +728,11 @@ async def send_receipt(bot):
     state = ("Rezervare confirmată" if ro else "Бронь подтверждена") if data["status"] == "confirmed" else (
         "Cererea a fost înregistrată și așteaptă confirmarea administratorului." if ro else
         "Заявка зарегистрирована и ожидает подтверждения администратора.")
+    vehicle = {"bus": "Autocar" if ro else "Автобус", "mini": "Microbuz" if ro else "Микроавтобус"}.get(data.get("vehicle"))
+    if vehicle:
+        when += "\n" + vehicle
+    if len(data["numbers"]) == 1:
+        label = "Loc alocat automat" if ro else "Ваше место"
     text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{label}: № {seats}\n{state}"
     channel = "failed"
     if data.get("chat"):
