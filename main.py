@@ -754,7 +754,16 @@ async def send_receipt(bot):
 
 
 async def booking_loop(bot):
+    next_check = 0
     while True:
+        now = asyncio.get_running_loop().time()
+        if now >= next_check:
+            next_check = now + 300
+            try:
+                ready = all(os.getenv("SMTP_" + key) for key in ("USER", "PASSWORD", "HOST", "FROM"))
+                await booking_rpc("heartbeat", version=os.getenv("RENDER_GIT_COMMIT") or "seats-v3", smtp_ready=ready)
+            except Exception:
+                logging.warning("Booking worker health update unavailable")
         try:
             sent = await deliver_booking(bot)
             delivered = await send_receipt(bot)
