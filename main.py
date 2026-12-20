@@ -1,212 +1,368 @@
 import os
 import logging
 import math
+from pathlib import Path
 from threading import Thread
-from datetime import datetime
+from datetime import datetime, timezone
 
 from flask import Flask
 from supabase import create_client
-from telegram import (
-    Update,
-    ReplyKeyboardMarkup,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-)
+from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    ContextTypes, filters,
 )
 
 # -------------------- НАСТРОЙКИ --------------------
-
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+# Не записывать URL запросов Telegram с токеном в обычный лог.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 TOKEN = os.environ["BOT_TOKEN"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
-
-# Существующий ID администратора оставлен без изменений.
 ADMIN_ID = 1240282549
-
-# Одна валюта на каждую поездку, без конвертации.
-TRIP_CURRENCIES = {
-    "🇲🇩 MDL": "MDL",
-    "🇺🇸 USD": "USD",
-    "🇪🇺 EUR": "EUR",
-    "🇷🇴 RON": "RON",
-}
+MAX_MEDIA = 10
+LOGO_PATH = Path(__file__).resolve().parent / "logo.png"
+TRIP_CURRENCIES = {"🇲🇩 MDL": "MDL", "🇺🇸 USD": "USD", "🇪🇺 EUR": "EUR", "🇷🇴 RON": "RON"}
 TRIP_CURRENCY_STEP = 8
 TRIP_PRICE_STEP = 9
 TRIP_SEATS_STEP = 10
 TRIP_PHOTO_STEP = 11
 
 db = create_client(SUPABASE_URL, SUPABASE_KEY)
-
 web = Flask(__name__)
-
-
-# -------------------- RENDER --------------------
 
 @web.route("/")
 def home():
     return "PILIGRIM MD Bot is running!", 200
 
-
 @web.route("/health")
 def health():
     return "OK", 200
 
-
 def run_web():
-    web.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000)),
-        use_reloader=False,
-    )
-
+    web.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), use_reloader=False)
 
 # -------------------- МЕНЮ --------------------
+def keyboard(buttons):
+    return ReplyKeyboardMarkup(buttons, resize_keyboard=True, is_persistent=True)
 
 def user_menu(lang="ru"):
     if lang == "ro":
-        buttons = [
+        return keyboard([
             ["🌍 Excursii", "🇷🇺 Русский"],
             ["📞 Contacte", "🔐 Administrator"],
             ["🌐 Rețele sociale"],
-        ]
-    else:
-        buttons = [
-            ["🌍 Поездки", "🇷🇴 Română"],
-            ["📞 Контакты", "🔐 Администратор"],
-            ["🌐 Наши социальные сети"],
-        ]
-
-    return ReplyKeyboardMarkup(
-        buttons,
-        resize_keyboard=True,
-        is_persistent=True,
-    )
-
+            ["📸 Foto și video de la turiști"],
+            ["🏆 Galeria turiștilor"],
+            ["⭐ Evaluați PILIGRIM MD"],
+        ])
+    return keyboard([
+        ["🌍 Поездки", "🇷🇴 Română"],
+        ["📞 Контакты", "🔐 Администратор"],
+        ["🌐 Наши социальные сети"],
+        ["📸 Фото и видео туристов"],
+        ["🏆 Галерея туристов"],
+        ["⭐ Оценить PILIGRIM MD"],
+    ])
 
 def admin_menu():
-    return ReplyKeyboardMarkup(
-        [
-            ["➕ Добавить поездку", "📋 Мои поездки"],
-            ["🌍 Каталог", "❌ Отмена"],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
-
+    return keyboard([
+        ["➕ Добавить поездку", "📋 Мои поездки"],
+        ["🌍 Каталог", "❌ Отмена"],
+        ["🏠 Главное меню"],
+    ])
 
 def currency_menu():
     labels = list(TRIP_CURRENCIES)
-    return ReplyKeyboardMarkup(
-        [labels[:2], labels[2:], ["❌ Отмена"]],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
+    return keyboard([labels[:2], labels[2:], ["❌ Отмена", "🏠 Главное меню"]])
 
+def trip_form_menu():
+    return keyboard([["❌ Отмена", "🏠 Главное меню"]])
 
 def social_menu():
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "📘 Facebook",
-                url="https://www.facebook.com/profile.php?id=100094503260340",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📸 Instagram",
-                url="https://www.instagram.com/ekskursiipiligrimmoldova/",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📱 Viber",
-                url="https://clck.ru/3Dfbyr",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "✈️ Telegram",
-                url="https://t.me/piligrimexcursii",
-            )
-        ],
+        [InlineKeyboardButton("📘 Facebook", url="https://www.facebook.com/profile.php?id=100094503260340")],
+        [InlineKeyboardButton("📸 Instagram", url="https://www.instagram.com/ekskursiipiligrimmoldova/")],
+        [InlineKeyboardButton("📱 Viber", url="https://clck.ru/3Dfbyr")],
+        [InlineKeyboardButton("✈️ Telegram", url="https://t.me/piligrimexcursii")],
     ])
 
-
 def call_menu(lang="ru"):
-    """Показывает контакт компании; звонок запускается из карточки контакта."""
     label = "📞 Sunați la PILIGRIM MD" if lang == "ro" else "📞 Позвонить в PILIGRIM MD"
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(label, callback_data="show_company_contact")
-    ]])
-
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data="show_company_contact")]])
 
 async def show_company_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await context.bot.send_contact(
-        chat_id=query.message.chat_id,
-        phone_number="+373062110100",
-        first_name="PILIGRIM MD",
+    await context.bot.send_contact(chat_id=query.message.chat_id, phone_number="+373062110100", first_name="PILIGRIM MD")
+
+def clear_trip(context):
+    for key in ("adding_trip", "trip_data", "trip_step"):
+        context.user_data.pop(key, None)
+
+def clear_community(context):
+    for key in ("community_submission", "community_step", "rating_message_id"):
+        context.user_data.pop(key, None)
+
+def clear_drafts(context):
+    clear_trip(context)
+    clear_community(context)
+
+def lang_of(context):
+    return context.user_data.get("lang", "ru")
+
+# -------------------- СТАРТ И ЯЗЫК --------------------
+async def send_welcome(update, context, with_call=True):
+    lang = lang_of(context)
+    greeting = (
+        "Bine ați venit la PILIGRIM MD! ✈️\n\nCălătorii, excursii și impresii de neuitat!"
+        if lang == "ro" else
+        "Добро пожаловать в PILIGRIM MD! ✈️\n\nПутешествия, экскурсии и незабываемые впечатления!"
     )
-
-
-# -------------------- СТАРТ --------------------
+    # Необязательное изображение над приветствием: logo.png рядом с main.py.
+    sent_logo = False
+    if LOGO_PATH.is_file():
+        try:
+            with LOGO_PATH.open("rb") as logo:
+                await update.message.reply_photo(photo=logo, caption=greeting, reply_markup=user_menu(lang))
+            sent_logo = True
+        except Exception:
+            logger.exception("Не удалось показать логотип")
+    if not sent_logo:
+        await update.message.reply_text(greeting, reply_markup=user_menu(lang))
+    if with_call:
+        text = "Contactați-ne:" if lang == "ro" else "Свяжитесь с нами одним нажатием:"
+        await update.message.reply_text(text, reply_markup=call_menu(lang))
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    context.user_data["lang"] = "ru"
+    clear_drafts(context)
+    context.user_data.setdefault("lang", "ru")
+    await send_welcome(update, context)
 
-    await update.message.reply_text(
-        "Добро пожаловать в PILIGRIM MD! ✈️\n\n"
-        "Путешествия, экскурсии и незабываемые впечатления!",
-        reply_markup=user_menu("ru"),
+async def change_language(update, context):
+    clear_drafts(context)
+    context.user_data["lang"] = "ro" if update.message.text == "🇷🇴 Română" else "ru"
+    await send_welcome(update, context, with_call=False)
+
+# -------------------- ОТЗЫВЫ И МАТЕРИАЛЫ ТУРИСТОВ --------------------
+def finish_menu(lang="ru"):
+    return keyboard([["✅ Gata", "❌ Anulare"]] if lang == "ro" else [["✅ Готово", "❌ Отмена"]])
+
+def review_cancel_menu(lang="ru"):
+    return keyboard([["❌ Anulare"]] if lang == "ro" else [["❌ Отмена"]])
+
+def rating_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⭐" * n, callback_data=f"rating_{n}")] for n in range(5, 0, -1)
+    ])
+
+async def begin_media_submission(update, context):
+    clear_drafts(context)
+    lang = lang_of(context)
+    context.user_data["community_submission"] = {"kind": "gallery", "media": []}
+    context.user_data["community_step"] = "media"
+    prompt = (
+        "Trimiteți până la 10 fotografii sau videoclipuri. Materialele aprobate pot apărea în galerie. Apăsați «Gata»."
+        if lang == "ro" else
+        "Отправьте до 10 фотографий или видео. После проверки материалы могут появиться в галерее. Нажмите «Готово»."
     )
+    await update.message.reply_text(prompt, reply_markup=finish_menu(lang))
+
+async def begin_review(update, context):
+    clear_drafts(context)
+    lang = lang_of(context)
+    context.user_data["community_submission"] = {"kind": "review", "media": []}
+    context.user_data["community_step"] = "rating"
     await update.message.reply_text(
-        "Свяжитесь с нами одним нажатием:",
-        reply_markup=call_menu("ru"),
+        "Recenzia aprobată poate apărea în galerie." if lang == "ro" else "После проверки ваш отзыв может появиться в галерее.",
+        reply_markup=review_cancel_menu(lang),
+    )
+    sent = await update.message.reply_text(
+        "Câte stele acordați PILIGRIM MD?" if lang == "ro" else "Сколько звёзд вы поставите PILIGRIM MD?",
+        reply_markup=rating_keyboard(),
+    )
+    context.user_data["rating_message_id"] = sent.message_id
+
+async def send_admin_submission(context, submission_id, payload):
+    # Кнопки проверки появляются после отправки всех приложенных материалов.
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=(f"🆕 Новая заявка #{submission_id}\n"
+              f"Тип: {'Отзыв' if payload['kind'] == 'review' else 'Фото/видео'}\n"
+              f"Имя: {payload['user_name']}\nTelegram: @{payload['username'] or '—'}\n"
+              f"User ID: {payload['user_id']}\n"
+              f"Оценка: {payload['rating'] or '—'} ⭐\nФайлов: {len(payload['media'])}"),
+    )
+    if payload["review_text"]:
+        await context.bot.send_message(chat_id=ADMIN_ID, text=payload["review_text"])
+    for item in payload["media"]:
+        if item["type"] == "photo":
+            await context.bot.send_photo(chat_id=ADMIN_ID, photo=item["file_id"])
+        elif item["type"] == "video":
+            await context.bot.send_video(chat_id=ADMIN_ID, video=item["file_id"])
+    await context.bot.send_message(
+        chat_id=ADMIN_ID, text=f"Проверка заявки #{submission_id}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Одобрить", callback_data=f"moderate_approve_{submission_id}"),
+            InlineKeyboardButton("❌ Отклонить", callback_data=f"moderate_reject_{submission_id}"),
+        ]]),
     )
 
-
-# -------------------- ЯЗЫК --------------------
-
-async def change_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message.text
-
-    if msg == "🇷🇴 Română":
-        context.user_data["lang"] = "ro"
+async def save_community_submission(update, context):
+    submission = context.user_data.get("community_submission")
+    if not submission:
+        return
+    user = update.effective_user
+    lang = lang_of(context)
+    payload = {
+        "user_id": user.id, "user_name": user.full_name or "",
+        "username": user.username or "", "lang": lang,
+        "kind": submission["kind"], "rating": submission.get("rating"),
+        "review_text": submission.get("review_text", ""), "media": submission.get("media", []),
+        "status": "pending", "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        rows = db.table("community_submissions").insert(payload).execute().data or []
+        submission_id = rows[0]["id"]
+    except Exception:
+        logger.exception("Не удалось сохранить материал/отзыв туриста")
         await update.message.reply_text(
-            "Bine ați venit la PILIGRIM MD! ✈️",
-            reply_markup=user_menu("ro"),
+            "Nu am putut salva. Apăsați «Gata» pentru a încerca din nou." if lang == "ro" else
+            "Не удалось сохранить. Попробуйте позже, снова нажав «Готово».",
+            reply_markup=finish_menu(lang),
         )
+        return
+    # Заявка уже сохранена: не вставляем её снова при ошибке уведомления.
+    clear_community(context)
+    try:
+        await send_admin_submission(context, submission_id, payload)
+    except Exception:
+        logger.exception("Не удалось уведомить администратора о заявке %s", submission_id)
+    await update.message.reply_text(
+        "Mulțumim! Materialul a fost salvat pentru verificare." if lang == "ro" else
+        "Спасибо! Материал сохранён для проверки администратором. Без одобрения он не появится в галерее.",
+        reply_markup=user_menu(lang),
+    )
 
-    elif msg == "🇷🇺 Русский":
-        context.user_data["lang"] = "ru"
-        await update.message.reply_text(
-            "Добро пожаловать в PILIGRIM MD! ✈️",
-            reply_markup=user_menu("ru"),
+async def handle_community_media(update, context):
+    submission = context.user_data.get("community_submission")
+    if not submission or context.user_data.get("community_step") != "media":
+        return
+    lang = lang_of(context)
+    media = submission["media"]
+    if len(media) >= MAX_MEDIA:
+        await update.message.reply_text("Limita este de 10 fișiere." if lang == "ro" else "Можно отправить не более 10 файлов.")
+        return
+    if update.message.photo:
+        media.append({"type": "photo", "file_id": update.message.photo[-1].file_id})
+    elif update.message.video:
+        media.append({"type": "video", "file_id": update.message.video.file_id})
+    else:
+        return
+    await update.message.reply_text(
+        f"Fișier primit ({len(media)}/{MAX_MEDIA})." if lang == "ro" else f"Файл получен ({len(media)}/{MAX_MEDIA}).",
+        reply_markup=finish_menu(lang),
+    )
+
+async def show_approved_gallery(update, context):
+    lang = lang_of(context)
+    try:
+        entries = (db.table("community_submissions")
+                   .select("kind,rating,review_text,media,created_at")
+                   .eq("status", "approved").order("created_at", desc=True).limit(20).execute().data or [])
+        if not entries:
+            await update.message.reply_text("Galeria va fi disponibilă în curând." if lang == "ro" else "Галерея пока пуста. Одобренные материалы появятся здесь.")
+            return
+        await update.message.reply_text("🏆 Galeria turiștilor PILIGRIM MD" if lang == "ro" else "🏆 Галерея туристов PILIGRIM MD")
+        for entry in entries:
+            parts = []
+            if entry.get("rating"):
+                parts.append("⭐" * entry["rating"] + f" {entry['rating']}/5")
+            if entry.get("review_text"):
+                parts.append(entry["review_text"])
+            caption = "\n".join(parts) or ("Foto/video de la turiști" if lang == "ro" else "Фото и видео туристов")
+            # Отзывы без фотографий тоже отображаются.
+            for start_index in range(0, len(caption), 4000):
+                await update.message.reply_text(caption[start_index:start_index + 4000])
+            for item in entry.get("media") or []:
+                try:
+                    if item.get("type") == "photo":
+                        await update.message.reply_photo(photo=item["file_id"])
+                    elif item.get("type") == "video":
+                        await update.message.reply_video(video=item["file_id"])
+                except Exception:
+                    logger.exception("Не удалось показать файл из галереи")
+    except Exception:
+        logger.exception("Ошибка загрузки галереи")
+        await update.message.reply_text("Galeria nu este disponibilă momentan." if lang == "ro" else "Не удалось загрузить галерею. Попробуйте позже.")
+
+async def handle_rating_and_moderation(update, context):
+    query = update.callback_query
+    data = query.data or ""
+    if data.startswith("rating_"):
+        submission = context.user_data.get("community_submission")
+        if (not submission or context.user_data.get("community_step") != "rating"
+                or context.user_data.get("rating_message_id") != query.message.message_id):
+            await query.answer("Сессия оценки завершена.", show_alert=True)
+            return
+        rating = int(data.split("_")[1])
+        if rating not in range(1, 6):
+            await query.answer("Неверная оценка.")
+            return
+        submission["rating"] = rating
+        context.user_data["community_step"] = "review_text"
+        await query.answer()
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            logger.info("Не удалось убрать кнопки оценки")
+        await query.message.reply_text(
+            "Scrieți recenzia sau trimiteți «Sari peste»." if lang_of(context) == "ro" else
+            "Напишите отзыв или отправьте «Пропустить».",
+            reply_markup=review_cancel_menu(lang_of(context)),
         )
-
+        return
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("Доступ запрещён.", show_alert=True)
+        return
+    _, action, submission_id = data.split("_", 2)
+    status = "approved" if action == "approve" else "rejected"
+    try:
+        rows = (db.table("community_submissions").update({
+            "status": status, "moderated_at": datetime.now(timezone.utc).isoformat(), "moderated_by": ADMIN_ID,
+        }).eq("id", int(submission_id)).eq("status", "pending").execute().data or [])
+    except Exception:
+        logger.exception("Ошибка модерации заявки %s", submission_id)
+        await query.answer("Не удалось обновить статус.", show_alert=True)
+        return
+    if not rows:
+        await query.answer("Заявка уже обработана или не найдена.", show_alert=True)
+        return
+    await query.answer("Одобрено" if status == "approved" else "Отклонено")
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(f"Заявка #{submission_id}: {'одобрена' if status == 'approved' else 'отклонена'}.")
+    except Exception:
+        logger.exception("Не удалось обновить сообщение модерации")
+    try:
+        row = rows[0]
+        if row.get("lang") == "ro":
+            notice = "Materialul dvs. a fost aprobat. Mulțumim!" if status == "approved" else "Materialul dvs. nu a trecut moderarea. Mulțumim."
+        else:
+            notice = "Ваш материал одобрен командой PILIGRIM MD. Спасибо!" if status == "approved" else "Спасибо за отправку. Материал не прошёл модерацию."
+        await context.bot.send_message(chat_id=row["user_id"], text=notice)
+    except Exception:
+        logger.info("Не удалось уведомить автора заявки %s", submission_id)
 
 # -------------------- ДОБАВЛЕНИЕ ПОЕЗДКИ --------------------
-
 def start_add_trip(context):
+    clear_drafts(context)
     context.user_data["adding_trip"] = True
     context.user_data["trip_data"] = {}
     context.user_data["trip_step"] = 0
-
 
 async def ask_trip_question(update, context):
     questions = [
@@ -214,368 +370,248 @@ async def ask_trip_question(update, context):
         "Введите название поездки на румынском:",
         "Введите описание поездки на русском:",
         "Введите описание поездки на румынском:",
-        "Введите страну:",
-        "Введите маршрут:",
+        "Введите страну:", "Введите маршрут:",
         "Введите дату поездки в формате ГГГГ-ММ-ДД:",
         "Введите время отправления в формате ЧЧ:ММ:",
         "💰 Выберите валюту поездки:",
-        "Введите цену:",
-        "Введите количество свободных мест:",
+        "Введите цену:", "Введите количество свободных мест:",
         "Отправьте фотографию поездки или напишите «Пропустить».",
     ]
-
     step = context.user_data["trip_step"]
     if step == TRIP_CURRENCY_STEP:
-        await update.message.reply_text(
-            questions[step],
-            reply_markup=currency_menu(),
-        )
+        await update.message.reply_text(questions[step], reply_markup=currency_menu())
     elif step == TRIP_PRICE_STEP:
         currency = context.user_data["trip_data"]["currency"]
-        await update.message.reply_text(
-            f"Введите цену поездки в {currency} (только сумму):",
-            reply_markup=admin_menu(),
-        )
+        await update.message.reply_text(f"Введите цену поездки в {currency} (только сумму):", reply_markup=trip_form_menu())
+    elif step == TRIP_PHOTO_STEP:
+        await update.message.reply_text(questions[step], reply_markup=keyboard([["Пропустить"], ["❌ Отмена", "🏠 Главное меню"]]))
     else:
-        await update.message.reply_text(questions[step])
-
+        await update.message.reply_text(questions[step], reply_markup=trip_form_menu())
 
 async def save_trip(update, context):
-    data = context.user_data["trip_data"]
-
-    trip = {
-        "title_ru": data["title_ru"],
-        "title_ro": data["title_ro"],
-        "description_ru": data["description_ru"],
-        "description_ro": data["description_ro"],
-        "country": data["country"],
-        "route": data["route"],
-        "departure_date": data["departure_date"],
-        "departure_time": data["departure_time"],
-        "price": data["price"],
-        "currency": data["currency"],
-        "available_seats": data["available_seats"],
-        "photo_urls": data.get("photo_urls", []),
-        "is_published": True,
-    }
-
-    try:
-        db.table("trips").insert(trip).execute()
-
-        context.user_data.pop("adding_trip", None)
-        context.user_data.pop("trip_data", None)
-        context.user_data.pop("trip_step", None)
-
-        await update.message.reply_text(
-            "✅ Поездка успешно добавлена и опубликована!",
-            reply_markup=admin_menu(),
-        )
-
-    except Exception:
-        logger.exception("Ошибка сохранения поездки")
-        await update.message.reply_text(
-            "❌ Не удалось сохранить поездку.\n"
-            "Проверьте подключение к Supabase и права доступа.",
-            reply_markup=admin_menu(),
-        )
-
-
-# -------------------- ФОТОГРАФИЯ ПОЕЗДКИ --------------------
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.user_data.get("adding_trip"):
-        return
-
     if update.effective_user.id != ADMIN_ID:
         return
-
-    step = context.user_data.get("trip_step")
-
-    if step != TRIP_PHOTO_STEP:
+    data = context.user_data["trip_data"]
+    trip = {
+        "title_ru": data["title_ru"], "title_ro": data["title_ro"],
+        "description_ru": data["description_ru"], "description_ro": data["description_ro"],
+        "country": data["country"], "route": data["route"],
+        "departure_date": data["departure_date"], "departure_time": data["departure_time"],
+        "price": data["price"], "currency": data["currency"],
+        "available_seats": data["available_seats"], "photo_urls": data.get("photo_urls", []),
+        "is_published": True,
+    }
+    try:
+        db.table("trips").insert(trip).execute()
+    except Exception:
+        logger.exception("Ошибка сохранения поездки")
+        await update.message.reply_text("❌ Не удалось сохранить поездку. Проверьте Supabase и попробуйте снова.")
         return
+    clear_trip(context)
+    await update.message.reply_text("✅ Поездка успешно добавлена и опубликована!", reply_markup=admin_menu())
 
-    photo = update.message.photo[-1]
-    context.user_data["trip_data"]["photo_urls"] = [photo.file_id]
+async def handle_photo(update, context):
+    if context.user_data.get("community_step") == "media":
+        await handle_community_media(update, context)
+        return
+    if update.effective_user.id == ADMIN_ID and context.user_data.get("adding_trip") and context.user_data.get("trip_step") == TRIP_PHOTO_STEP:
+        context.user_data["trip_data"]["photo_urls"] = [update.message.photo[-1].file_id]
+        await save_trip(update, context)
 
-    await save_trip(update, context)
+async def handle_video(update, context):
+    await handle_community_media(update, context)
 
+async def handle_trip_text(update, context, msg):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    step = context.user_data["trip_step"]
+    data = context.user_data["trip_data"]
+    fields = ["title_ru", "title_ro", "description_ru", "description_ro", "country", "route", "departure_date", "departure_time", "currency", "price", "available_seats"]
+    if step == TRIP_CURRENCY_STEP:
+        currency = TRIP_CURRENCIES.get(msg, msg.upper())
+        if currency not in TRIP_CURRENCIES.values():
+            await update.message.reply_text("Пожалуйста, выберите MDL, USD, EUR или RON.", reply_markup=currency_menu())
+            return
+        data["currency"] = currency
+    elif step == TRIP_PHOTO_STEP:
+        if msg.lower() in ("пропустить", "skip", "пропустить фото"):
+            data["photo_urls"] = []
+            await save_trip(update, context)
+        else:
+            await update.message.reply_text("Отправьте фотографию или нажмите «Пропустить».")
+        return
+    else:
+        try:
+            value = msg
+            if step == 6:
+                value = datetime.strptime(msg, "%Y-%m-%d").date().isoformat()
+            elif step == 7:
+                value = datetime.strptime(msg, "%H:%M").strftime("%H:%M")
+            elif step == TRIP_PRICE_STEP:
+                value = float(msg.replace(",", "."))
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError()
+            elif step == TRIP_SEATS_STEP:
+                value = int(msg)
+                if value < 0:
+                    raise ValueError()
+            if not msg:
+                raise ValueError()
+            data[fields[step]] = value
+        except ValueError:
+            await update.message.reply_text("Неверный формат. Попробуйте ещё раз.")
+            return
+    context.user_data["trip_step"] += 1
+    await ask_trip_question(update, context)
 
 # -------------------- СПИСОК ПОЕЗДОК --------------------
-
 async def show_trips(update, context, admin=False):
+    lang = lang_of(context)
+    ro = lang == "ro" and not admin
     try:
         query = db.table("trips").select("*")
-
         if not admin:
             query = query.eq("is_published", True)
-
-        result = query.order("departure_date").execute()
-        trips = result.data or []
-
+        trips = query.order("departure_date").execute().data or []
         if not trips:
-            await update.message.reply_text("Пока поездок нет.")
+            await update.message.reply_text("Momentan nu sunt excursii." if ro else "Пока поездок нет.")
             return
-
         for trip in trips:
-            title = trip.get("title_ru") or "Поездка"
-            country = trip.get("country") or ""
-            route = trip.get("route") or ""
-            date = trip.get("departure_date") or ""
+            title = (trip.get("title_ro") if ro else trip.get("title_ru")) or trip.get("title_ru") or "Excursie"
             price = trip.get("price", "")
             currency = trip.get("currency") or "MDL"
-            seats = trip.get("available_seats", 0)
-
+            if isinstance(price, float) and price.is_integer():
+                price = int(price)
             text = (
                 f"✈️ {title}\n"
-                f"🌍 Страна: {country}\n"
-                f"🗺 Маршрут: {route}\n"
-                f"📅 Дата: {date}\n"
-                f"💰 Цена: {price} {currency}\n"
-                f"👥 Свободных мест: {seats}"
+                f"🌍 {'Țara' if ro else 'Страна'}: {trip.get('country') or ''}\n"
+                f"🗺 {'Traseu' if ro else 'Маршрут'}: {trip.get('route') or ''}\n"
+                f"📅 {'Data' if ro else 'Дата'}: {trip.get('departure_date') or ''}\n"
+                f"💰 {'Preț' if ro else 'Цена'}: {price} {currency}\n"
+                f"👥 {'Locuri disponibile' if ro else 'Свободных мест'}: {trip.get('available_seats', 0)}"
             )
-
-            photo_ids = trip.get("photo_urls") or []
-
-            if photo_ids:
+            photos = trip.get("photo_urls") or []
+            if photos:
                 try:
-                    await update.message.reply_photo(
-                        photo=photo_ids[0],
-                        caption=text,
-                    )
+                    await update.message.reply_photo(photo=photos[0], caption=text)
+                    continue
                 except Exception:
-                    await update.message.reply_text(text)
-            else:
-                await update.message.reply_text(text)
-
+                    logger.info("Не удалось показать фото поездки")
+            await update.message.reply_text(text)
     except Exception:
         logger.exception("Ошибка загрузки поездок")
-        await update.message.reply_text(
-            "Не удалось загрузить поездки. Проверьте подключение к базе данных."
-        )
-
+        await update.message.reply_text("Nu am putut încărca excursiile." if ro else "Не удалось загрузить поездки. Проверьте подключение к базе данных.")
 
 # -------------------- ОБРАБОТКА ТЕКСТА --------------------
+async def admin_panel(update, context):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    clear_drafts(context)
+    await update.message.reply_text("Панель администратора PILIGRIM MD", reply_markup=admin_menu())
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_text(update, context):
     msg = update.message.text.strip()
     user_id = update.effective_user.id
-
-    logger.info(
-        "ADMIN CHECK: user_id=%s ADMIN_ID=%s",
-        user_id,
-        ADMIN_ID,
-    )
-
-    if msg == "❌ Отмена":
-        context.user_data.pop("adding_trip", None)
-        context.user_data.pop("trip_data", None)
-        context.user_data.pop("trip_step", None)
-
-        await update.message.reply_text(
-            "Действие отменено.",
-            reply_markup=admin_menu() if user_id == ADMIN_ID else user_menu(
-                context.user_data.get("lang", "ru")
-            ),
-        )
+    lang = lang_of(context)
+    if msg in ("🏠 Главное меню", "🏠 Meniul principal"):
+        clear_drafts(context)
+        await update.message.reply_text("Meniul principal PILIGRIM MD" if lang == "ro" else "Главное меню PILIGRIM MD", reply_markup=user_menu(lang))
         return
-
-    # Язык
+    if msg in ("❌ Отмена", "❌ Anulare"):
+        was_trip = context.user_data.get("adding_trip") and user_id == ADMIN_ID
+        clear_drafts(context)
+        await update.message.reply_text("Acțiune anulată." if lang == "ro" else "Действие отменено.", reply_markup=admin_menu() if was_trip else user_menu(lang))
+        return
     if msg in ("🇷🇴 Română", "🇷🇺 Русский"):
         await change_language(update, context)
         return
-
-    # Социальные сети
-    if msg in ("🌐 Наши социальные сети", "🌐 Rețele sociale"):
-        lang = context.user_data.get("lang", "ru")
-
-        if lang == "ro":
-            social_text = (
-                "🌍 Urmăriți călătoriile PILIGRIM MD!\n\n"
-                "Noutăți, fotografii, excursii și oferte speciale.\n"
-                "Vă așteptăm pe paginile noastre:"
-            )
-        else:
-            social_text = (
-                "🌍 Следите за путешествиями PILIGRIM MD!\n\n"
-                "Новости, фотографии, экскурсии и специальные предложения.\n"
-                "Присоединяйтесь к нам в социальных сетях:"
-            )
-
-        await update.message.reply_text(
-            social_text,
-            reply_markup=social_menu(),
-        )
+    if msg in ("🔐 Администратор", "🔐 Administrator"):
+        await admin_panel(update, context)
         return
-
-    # Администратор
-    if msg in ("🔐 Администратор", "🔐 Administrator", "/admin"):
-        if user_id == ADMIN_ID:
-            await update.message.reply_text(
-                "Панель администратора PILIGRIM MD",
-                reply_markup=admin_menu(),
-            )
-        else:
-            await update.message.reply_text("Доступ запрещён.")
-        return
-
-    # Добавление поездки
     if msg == "➕ Добавить поездку":
         if user_id != ADMIN_ID:
             await update.message.reply_text("Доступ запрещён.")
             return
-
         start_add_trip(context)
         await ask_trip_question(update, context)
         return
-
-    # Мои поездки
+    if context.user_data.get("adding_trip"):
+        await handle_trip_text(update, context, msg)
+        return
+    if msg in ("📸 Фото и видео туристов", "📸 Foto și video de la turiști"):
+        await begin_media_submission(update, context)
+        return
+    if msg in ("⭐ Оценить PILIGRIM MD", "⭐ Evaluați PILIGRIM MD"):
+        await begin_review(update, context)
+        return
+    if msg in ("🏆 Галерея туристов", "🏆 Galeria turiștilor"):
+        await show_approved_gallery(update, context)
+        return
+    step = context.user_data.get("community_step")
+    if step == "rating":
+        await update.message.reply_text("Alegeți stelele de mai sus." if lang == "ro" else "Выберите количество звёзд выше.")
+        return
+    if step == "review_text":
+        submission = context.user_data["community_submission"]
+        if msg.lower() not in ("пропустить", "sari peste", "skip"):
+            submission["review_text"] = msg
+        context.user_data["community_step"] = "media"
+        await update.message.reply_text(
+            "Trimiteți foto/video (opțional), apoi apăsați «Gata»." if lang == "ro" else
+            "При желании добавьте фото или видео, затем нажмите «Готово».",
+            reply_markup=finish_menu(lang),
+        )
+        return
+    if step == "media":
+        if msg in ("✅ Готово", "✅ Gata"):
+            submission = context.user_data["community_submission"]
+            if submission["kind"] == "gallery" and not submission["media"]:
+                await update.message.reply_text("Trimiteți cel puțin un fișier." if lang == "ro" else "Сначала отправьте хотя бы один файл.")
+                return
+            await save_community_submission(update, context)
+        else:
+            await update.message.reply_text("Trimiteți foto/video sau apăsați «Gata»." if lang == "ro" else "Отправьте фото/видео или нажмите «Готово».")
+        return
+    if msg in ("🌐 Наши социальные сети", "🌐 Rețele sociale"):
+        await update.message.reply_text(
+            "🌍 Urmăriți călătoriile PILIGRIM MD!\nNoutăți, fotografii, excursii și oferte speciale." if lang == "ro" else
+            "🌍 Следите за путешествиями PILIGRIM MD!\nНовости, фотографии, экскурсии и специальные предложения.",
+            reply_markup=social_menu(),
+        )
+        return
     if msg == "📋 Мои поездки":
         if user_id != ADMIN_ID:
             await update.message.reply_text("Доступ запрещён.")
             return
-
         await show_trips(update, context, admin=True)
         return
-
-    # Каталог
     if msg in ("🌍 Каталог", "🌍 Поездки", "🌍 Excursii"):
-        await show_trips(
-            update,
-            context,
-            admin=(user_id == ADMIN_ID and msg == "🌍 Каталог"),
-        )
+        await show_trips(update, context, admin=(user_id == ADMIN_ID and msg == "🌍 Каталог"))
         return
-
-    # Контакты
     if msg in ("📞 Контакты", "📞 Contacte"):
-        lang = context.user_data.get("lang", "ru")
-        if lang == "ro":
-            contact_text = (
-                "📞 PILIGRIM MD\n"
-                "Pentru excursii și rezervări, contactați-ne apăsând butonul de mai jos."
-            )
-        else:
-            contact_text = (
-                "📞 PILIGRIM MD\n"
-                "По вопросам поездок и бронирования нажмите кнопку ниже, чтобы позвонить нам."
-            )
         await update.message.reply_text(
-            contact_text,
+            "📞 PILIGRIM MD\nPentru excursii și rezervări, contactați-ne apăsând butonul de mai jos." if lang == "ro" else
+            "📞 PILIGRIM MD\nПо вопросам поездок и бронирования нажмите кнопку ниже, чтобы позвонить нам.",
             reply_markup=call_menu(lang),
         )
         return
+    await update.message.reply_text("Alegeți o opțiune din meniu." if lang == "ro" else "Выберите нужный пункт меню.", reply_markup=user_menu(lang))
 
-    # Заполнение формы поездки
-    if context.user_data.get("adding_trip"):
-        if user_id != ADMIN_ID:
-            await update.message.reply_text("Доступ запрещён.")
-            return
-
-        step = context.user_data["trip_step"]
-        data = context.user_data["trip_data"]
-
-        fields = [
-            "title_ru",
-            "title_ro",
-            "description_ru",
-            "description_ro",
-            "country",
-            "route",
-            "departure_date",
-            "departure_time",
-            "currency",
-            "price",
-            "available_seats",
-        ]
-
-        if step == TRIP_CURRENCY_STEP:
-            currency = TRIP_CURRENCIES.get(msg, msg.upper())
-            if currency not in TRIP_CURRENCIES.values():
-                await update.message.reply_text(
-                    "Пожалуйста, выберите MDL, USD, EUR или RON.",
-                    reply_markup=currency_menu(),
-                )
-                return
-
-            data["currency"] = currency
-            context.user_data["trip_step"] += 1
-            await ask_trip_question(update, context)
-            return
-
-        if step == TRIP_PHOTO_STEP:
-            if msg.lower() in ("пропустить", "skip", "пропустить фото"):
-                data["photo_urls"] = []
-                await save_trip(update, context)
-            else:
-                await update.message.reply_text(
-                    "Пожалуйста, отправьте фотографию или напишите «Пропустить»."
-                )
-            return
-
-        try:
-            if step == 6:
-                datetime.strptime(msg, "%Y-%m-%d")
-            elif step == 7:
-                datetime.strptime(msg, "%H:%M")
-            elif step == TRIP_PRICE_STEP:
-                price = float(msg.replace(",", "."))
-                if not math.isfinite(price) or price < 0:
-                    raise ValueError()
-            elif step == TRIP_SEATS_STEP:
-                if int(msg) < 0:
-                    raise ValueError()
-
-            field = fields[step]
-
-            if step == TRIP_PRICE_STEP:
-                data[field] = price
-            elif step == TRIP_SEATS_STEP:
-                data[field] = int(msg)
-            else:
-                data[field] = msg
-
-            context.user_data["trip_step"] += 1
-            await ask_trip_question(update, context)
-
-        except ValueError:
-            await update.message.reply_text(
-                "Неверный формат. Попробуйте ещё раз."
-            )
-
-        return
-
-    await update.message.reply_text(
-        "Выберите нужный пункт меню.",
-        reply_markup=user_menu(context.user_data.get("lang", "ru")),
-    )
-
-
-# -------------------- ЗАПУСК БОТА --------------------
-
+# -------------------- ЗАПУСК --------------------
 def main():
     Thread(target=run_web, daemon=True).start()
-
     application = Application.builder().token(TOKEN).build()
-
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CallbackQueryHandler(show_company_contact, pattern="^show_company_contact$"))
-    application.add_handler(CommandHandler("admin", handle_text))
-
-    application.add_handler(
-        MessageHandler(filters.PHOTO, handle_photo)
-    )
-
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
-    )
-
+    application.add_handler(CommandHandler("admin", admin_panel))
+    application.add_handler(CallbackQueryHandler(show_company_contact, pattern=r"^show_company_contact$"))
+    application.add_handler(CallbackQueryHandler(handle_rating_and_moderation, pattern=r"^(rating_[1-5]|moderate_(approve|reject)_\d+)$"))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    application.add_handler(MessageHandler(filters.VIDEO, handle_video))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     logger.info("PILIGRIM MD bot is starting...")
-
-    application.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
-    )
-
+    application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
