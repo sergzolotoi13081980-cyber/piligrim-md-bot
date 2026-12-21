@@ -658,6 +658,18 @@ async def booking_rpc(op, **payload):
         return await asyncio.to_thread(run)
 
 
+def ticket_info(data, ro=False):
+    train = data.get("vehicle") == "train"
+    vehicle = ("Tren" if ro else "Поезд") if train else ("Avion" if ro else "Самолёт")
+    lines = [vehicle]
+    for ticket in data.get("tickets") or []:
+        coach = (("vagon " if ro else "вагон ") + ticket["coach"] + ", ") if train else ""
+        lines.append(ticket["passenger"] + " — " + coach + ("loc " if ro else "место ") + ticket["seat"])
+    if len(lines) == 1:
+        lines.append("Locurile vor fi indicate după emiterea biletelor." if ro else "Места укажем после оформления билетов.")
+    return "\n".join(lines)
+
+
 def booking_text(item):
     t = item["trip_snapshot"]
     date = ".".join(str(t["date"]).split("-")[::-1])
@@ -666,6 +678,7 @@ def booking_text(item):
     if t.get("price") is not None:
         amount = Decimal(str(t["price"])) * item["passengers"]
         total = f"\n💰 Итого: {amount:.2f} {t.get('currency') or 'MDL'}"
+    seating = ticket_info(item) if item.get("vehicle") in ("train","plane") else "Номера мест: " + ", ".join(map(str, item.get("numbers") or []))
     return (
         f"📩 Заявка с сайта №{item['id']}\n"
         f"🌍 {str(t['title'])[:300]}\n"
@@ -673,7 +686,7 @@ def booking_text(item):
         f"👤 {item['customer_name']} ({item['language'].upper()})\n"
         f"📞 {item['phone']}\n"
         f"👥 Мест: {item['passengers']}{total}\n\n"
-        f"Номера мест: {', '.join(map(str, item.get('numbers') or []))}\n"
+        f"{seating}\n"
         "Сообщите клиенту решение по телефону."
     )
 
@@ -723,7 +736,7 @@ async def send_receipt(bot):
     ro = data["language"] == "ro"
     title = (data.get("title_ro") if ro else None) or t["title"]
     when = ".".join(t["date"].split("-")[::-1]) + " " + (t.get("time") or "")[:5]
-    seats = ", ".join(map(str, data["numbers"]))
+    seats = ", ".join(map(str, (data.get("numbers") or [])))
     label = "Locuri alocate automat" if ro else "Пассажирские места назначены автоматически"
     state = ("Rezervare confirmată" if ro else "Бронь подтверждена") if data["status"] == "confirmed" else (
         "Cererea a fost înregistrată și așteaptă confirmarea administratorului." if ro else
@@ -731,9 +744,11 @@ async def send_receipt(bot):
     vehicle = {"bus": "Autocar" if ro else "Автобус", "mini": "Microbuz" if ro else "Микроавтобус"}.get(data.get("vehicle"))
     if vehicle:
         when += "\n" + vehicle
-    if len(data["numbers"]) == 1:
+    if len((data.get("numbers") or [])) == 1:
         label = "Loc alocat automat" if ro else "Ваше место"
     text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{label}: № {seats}\n{state}"
+    if data.get("vehicle") in ("train", "plane"):
+        text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{ticket_info(data, ro)}\n{state}"
     channel = "failed"
     if data.get("chat"):
         try:
