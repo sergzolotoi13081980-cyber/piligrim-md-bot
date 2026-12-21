@@ -676,8 +676,10 @@ def booking_text(item):
     time = str(t.get("time") or "")[:5]
     total = ""
     if t.get("price") is not None:
-        amount = Decimal(str(t["price"])) * item["passengers"]
+        amount = Decimal(str(t["total"])) if "total" in t else Decimal(str(t["price"])) * item["passengers"]
         total = f"\n💰 Итого: {amount:.2f} {t.get('currency') or 'MDL'}"
+    if t.get("personal"):
+        total += f" · скидка на одно место {t['personal']}%"
     seating = ticket_info(item) if item.get("vehicle") in ("train","plane") else "Номера мест: " + ", ".join(map(str, item.get("numbers") or []))
     return (
         f"📩 Заявка с сайта №{item['id']}\n"
@@ -749,6 +751,9 @@ async def send_receipt(bot):
     text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{label}: № {seats}\n{state}"
     if data.get("vehicle") in ("train", "plane"):
         text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{ticket_info(data, ro)}\n{state}"
+    if t.get("personal"):
+        label = "Reducere pentru un loc" if ro else "Скидка на одно место"
+        text += f"\n{label} · {t['personal']}% · {t['total']} {t.get('currency') or 'MDL'} " + ("în total" if ro else "итого")
     channel = "failed"
     if data.get("chat"):
         try:
