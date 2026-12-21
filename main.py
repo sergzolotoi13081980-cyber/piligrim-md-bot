@@ -768,7 +768,21 @@ async def send_receipt(bot):
     return True
 
 
+def club_message(item):
+    ro = item.get("lang") == "ro"
+    if item.get("birthday"):
+        msg = ("La mulți ani! Vă dorim sănătate, oameni dragi aproape și călătorii de neuitat!" if ro else
+               "С днём рождения! Желаем здоровья, тёплых встреч и незабываемых путешествий!")
+        if item.get("offer"):
+            msg += ("\nReducerea de azi: " if ro else "\nВаша скидка сегодня: ") + str(item["offer"]) + "%"
+        return "🎂 PILIGRIM MD\n" + msg
+    title = ("S-au eliberat locuri. Rezervarea se face pe site." if ro else "Освободились места. Для бронирования подайте заявку на сайте.") if item["kind"] == "wait" else ("Noutăți din favorite" if ro else "Изменения в избранном")
+    link = "https://piligrim-md.ratedabode64.chatgpt.site/?trip=" + str(item["trip"]) + "&lang=" + ("ro" if ro else "ru") + "&src=telegram"
+    return f"PILIGRIM MD · {title}\n{item['title'][:230]}\n{item['date']} · {item['price']} {item['currency']}\n" + ("Locuri: " if ro else "Мест: ") + str(item["seats"]) + "\n" + link
+
+
 async def booking_loop(bot):
+    next_club = 0
     next_check = 0
     while True:
         now = asyncio.get_running_loop().time()
@@ -782,6 +796,12 @@ async def booking_loop(bot):
         try:
             sent = await deliver_booking(bot)
             delivered = await send_receipt(bot)
+            if now >= next_club:
+                next_club = now + 65
+                item = await booking_rpc("alert")
+                if item:
+                    await bot.send_message(chat_id=item["chat"], text=club_message(item), disable_web_page_preview=True)
+                    next_club = now + 3
             await asyncio.sleep(1 if sent or delivered else 6)
         except asyncio.CancelledError:
             raise
