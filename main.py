@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from flask import Flask
 from supabase import create_client
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
-from tourist_assistant import ASK_BUTTON, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact
+from tourist_assistant import ASK_BUTTON, ASK_BUTTON_ALIASES, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     ContextTypes, filters,
@@ -53,25 +53,35 @@ def run_web():
 def keyboard(buttons):
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, is_persistent=True)
 
+# Keep all original routes; only the displayed labels and arrangement are shorter.
+MENU_ALIASES = {
+    "🔐 Админ": "🔐 Администратор",
+    "🔐 Admin": "🔐 Administrator",
+    "📸 Фото/видео": "📸 Фото и видео туристов",
+    "📸 Foto/video": "📸 Foto și video de la turiști",
+    "🏆 Галерея": "🏆 Галерея туристов",
+    "🏆 Galerie": "🏆 Galeria turiștilor",
+    "⭐ Оценить": "⭐ Оценить PILIGRIM MD",
+    "⭐ Evaluare": "⭐ Evaluați PILIGRIM MD",
+    "🌐 Соцсети": "🌐 Наши социальные сети",
+    "🌐 Rețele": "🌐 Rețele sociale",
+}
+
 def user_menu(lang="ru"):
+    # Reserve a full-width row for the chatbot. All other actions fit in
+    # three compact rows; the actual button height is controlled by Telegram.
     if lang == "ro":
         return keyboard([
-            ["🌍 Excursii", "🇷🇺 Русский"],
-            [ASK_BUTTON["ro"], ASK_BUTTON["en"]],
-            ["📞 Contacte", "🔐 Administrator"],
-            ["🌐 Rețele sociale"],
-            ["📸 Foto și video de la turiști"],
-            ["🏆 Galeria turiștilor"],
-            ["⭐ Evaluați PILIGRIM MD"],
+            [ASK_BUTTON["ro"]],
+            ["🌍 Excursii", "📞 Contacte", "🔐 Admin"],
+            ["📸 Foto/video", "🏆 Galerie", "⭐ Evaluare"],
+            ["🌐 Rețele", "🇷🇺 Русский", ASK_BUTTON["en"]],
         ])
     return keyboard([
-        ["🌍 Поездки", "🇷🇴 Română"],
-        [ASK_BUTTON["ru"], ASK_BUTTON["en"]],
-        ["📞 Контакты", "🔐 Администратор"],
-        ["🌐 Наши социальные сети"],
-        ["📸 Фото и видео туристов"],
-        ["🏆 Галерея туристов"],
-        ["⭐ Оценить PILIGRIM MD"],
+        [ASK_BUTTON["ru"]],
+        ["🌍 Поездки", "📞 Контакты", "🔐 Админ"],
+        ["📸 Фото/видео", "🏆 Галерея", "⭐ Оценить"],
+        ["🌐 Соцсети", "🇷🇴 Română", ASK_BUTTON["en"]],
     ])
 
 def admin_menu():
@@ -606,6 +616,7 @@ async def admin_panel(update, context):
 
 async def handle_text(update, context):
     msg = update.message.text.strip()
+    msg = MENU_ALIASES.get(msg, msg)
     user_id = update.effective_user.id
     lang = lang_of(context)
     if msg in ("🏠 Главное меню", "🏠 Meniul principal"):
@@ -620,9 +631,8 @@ async def handle_text(update, context):
     if msg in ("🇷🇴 Română", "🇷🇺 Русский"):
         await change_language(update, context)
         return
-    if msg in ASK_BUTTON.values():
-        selected = next(lang for lang, label in ASK_BUTTON.items() if label == msg)
-        await begin_assistant(update, context, selected)
+    if msg in ASK_BUTTON_ALIASES:
+        await begin_assistant(update, context, ASK_BUTTON_ALIASES[msg])
         return
     if msg in ("🔐 Администратор", "🔐 Administrator"):
         await admin_panel(update, context)

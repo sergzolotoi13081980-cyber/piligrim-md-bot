@@ -15,11 +15,22 @@ from zoneinfo import ZoneInfo
 
 BASE = "https://piligrim-md.ratedabode64.chatgpt.site"
 PHONE = "+373 62 110 100"
-ASK_BUTTON = {"ru": "💬 Спросить PILIGRIM", "ro": "💬 Întreabă PILIGRIM", "en": "💬 Ask PILIGRIM"}
+ASK_BUTTON = {
+    "ru": "💬 Чат-бот: вопросы о поездках",
+    "ro": "💬 Chatbot: întrebări despre excursii",
+    "en": "🇬🇧 EN chat",
+}
+# Telegram clients may retain a previous keyboard after deployment.
+ASK_BUTTON_ALIASES = {
+    **{label: lang for lang, label in ASK_BUTTON.items()},
+    "💬 Спросить PILIGRIM": "ru",
+    "💬 Întreabă PILIGRIM": "ro",
+    "💬 Ask PILIGRIM": "en",
+}
 INTRO = {
-    "ru": "Здравствуйте! Я автоматический помощник PILIGRIM MD. Спросите о поездках, датах, ценах, свободных местах, маршрутах, регистрации и правилах. Например: «Когда следующая поездка в Яссы?» или «Сколько стоит поездка в Сороки?». Отвечаю по актуальной информации сайта. Могу отвечать на русском, румынском или английском. Для личных вопросов: " + PHONE,
-    "ro": "Bună ziua! Sunt asistentul automat PILIGRIM MD. Întrebați-mă despre excursii, date, prețuri, locuri libere, trasee, înregistrare sau reguli. De exemplu: «Când este următoarea excursie la Iași?» sau «Cât costă excursia la Soroca?». Răspund în baza informațiilor actuale de pe site, în română, rusă sau engleză. Pentru întrebări personale: " + PHONE,
-    "en": "Hello! I'm the automated PILIGRIM MD assistant. Ask about trips, dates, prices, available seats, routes, registration or travel rules. For example: “When is the next trip to Iași?” or “How much is the trip to Soroca?”. I use current information from our website and can answer in English, Romanian or Russian. For personal questions: " + PHONE,
+    "ru": "Здравствуйте! Это автоматический чат-бот PILIGRIM MD. Напишите название, город или дату конкретной поездки и задайте вопрос о цене, времени выезда, свободных местах, маршруте или правилах. Например: «Во сколько выезд в Яссы 2 января?» или «Сколько стоит поездка в Сороки?». Можно продолжать задавать вопросы о той же поездке. Отвечаю по актуальным данным сайта на русском, румынском и английском. Для личных вопросов: " + PHONE,
+    "ro": "Bună ziua! Sunt chatbotul automat PILIGRIM MD. Scrieți denumirea, orașul sau data unei excursii și întrebați despre preț, ora plecării, locuri libere, traseu sau reguli. De exemplu: «La ce oră plecăm la Iași pe 2 ianuarie?» sau «Cât costă excursia la Soroca?». Puteți continua cu întrebări despre aceeași excursie. Răspund pe baza datelor actuale de pe site, în română, rusă sau engleză. Pentru întrebări personale: " + PHONE,
+    "en": "Hello! I'm the automated PILIGRIM MD chatbot. Tell me the name, city or date of a particular trip and ask about the price, departure time, available seats, route or travel rules. For example: “What time do we leave for Iași on 2 January?” or “How much is the trip to Soroca?”. You can ask follow-up questions about the same trip. I use current website information and answer in English, Romanian or Russian. For personal questions: " + PHONE,
 }
 TEXT = {
     "ru": dict(found="По данным сайта PILIGRIM MD:", none="По этому запросу действующих поездок в каталоге не нашла. Уточните название, город или дату.", empty="Сейчас в каталоге нет предстоящих опубликованных поездок.", unknown="Я могу ответить только по опубликованным поездкам и правилам PILIGRIM MD. Уточните город, дату или вопрос о поездке. Для индивидуального ответа свяжитесь с организатором.", unavailable="Не удалось получить свежие данные сайта. Не буду угадывать. Попробуйте позже или позвоните организатору.", contact="Контакты PILIGRIM MD", catalog="Все поездки", more="Есть и другие совпадения — полный список на сайте.", date="Дата и время", price="Цена по каталогу", seats="Свободных мест", route="Маршрут", no_seats="Свободных мест нет. Уточните возможность записи в лист ожидания на сайте.", unknown_seats="Количество мест уточняйте у организатора", unknown_price="Цена уточняется", info="Подробности из карточки", missing_info="Подробности уточняйте у организатора", note="Наличие мест и цены могут меняться; проверьте карточку перед бронированием.", rules="Правила на сайте", private="Не могу проверить личную заявку, номер места, оплату, данные других туристов или изменить бронирование через этот чат. Откройте личный кабинет на сайте или свяжитесь с организатором.", greeting="Здравствуйте! Чем могу помочь? Напишите, куда или когда хотите поехать.", ru_missing="Описание на русском пока не опубликовано; уточните у организатора.", ro_missing="Описание на румынском пока не опубликовано; уточните у организатора.", en_missing="Описание на английском пока не опубликовано; уточните у организатора."),

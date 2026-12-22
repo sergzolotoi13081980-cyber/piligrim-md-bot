@@ -96,13 +96,26 @@ def mock_update(text="",chat_type="private",uid=42):
 class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_menu_question_and_language(self):
         for lang in ("ru","ro"):
-            labels=[x.text for row in bot.user_menu(lang).keyboard for x in row]
-            self.assertIn(ASK_BUTTON[lang],labels)
+            menu=bot.user_menu(lang)
+            labels=[x.text for row in menu.keyboard for x in row]
+            self.assertEqual([len(row) for row in menu.keyboard],[1,3,3,3])
+            self.assertTrue(menu.resize_keyboard)
+            self.assertTrue(menu.is_persistent)
+            self.assertEqual(len(set(labels)),10)
+            self.assertEqual(labels[0],ASK_BUTTON[lang])
             self.assertIn(ASK_BUTTON["en"],labels)
+            self.assertTrue(all(len(label)<=14 for label in labels[1:]))
+            routes={bot.MENU_ALIASES.get(label,label) for label in labels}
+            expected=({"🌍 Поездки","📞 Контакты","🔐 Администратор","📸 Фото и видео туристов",
+                       "🏆 Галерея туристов","⭐ Оценить PILIGRIM MD","🌐 Наши социальные сети","🇷🇴 Română"}
+                      if lang=="ru" else {"🌍 Excursii","📞 Contacte","🔐 Administrator",
+                       "📸 Foto și video de la turiști","🏆 Galeria turiștilor","⭐ Evaluați PILIGRIM MD",
+                       "🌐 Rețele sociale","🇷🇺 Русский"})
+            self.assertEqual(routes- {ASK_BUTTON[lang],ASK_BUTTON["en"]},expected)
         u=mock_update(ASK_BUTTON["ru"])
         c=SimpleNamespace(user_data={"lang":"ru"})
         await bot.handle_text(u,c)
-        self.assertIn("автоматический помощник",u.message.reply_text.call_args.args[0])
+        self.assertIn("автоматический чат-бот",u.message.reply_text.call_args.args[0])
         u=mock_update("Сколько стоит поездка в Яссы?")
         with patch.object(bot,"public_answer",return_value=Answer("750 MDL",(15,))) as qa:
             await bot.handle_text(u,c)
@@ -113,6 +126,33 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot,"public_answer",return_value=Answer("06:25",(15,))) as qa:
             await bot.handle_text(u,c)
             qa.assert_called_once_with(u.message.text,"en",(15,))
+
+    async def test_compact_and_cached_buttons(self):
+        for lang, labels in (
+            ("ru",("📸 Фото/видео","🏆 Галерея","⭐ Оценить","🔐 Админ","🌍 Поездки","🌐 Соцсети","📞 Контакты")),
+            ("ro",("📸 Foto/video","🏆 Galerie","⭐ Evaluare","🔐 Admin","🌍 Excursii","🌐 Rețele","📞 Contacte")),
+        ):
+            c=SimpleNamespace(user_data={"lang":lang})
+            for label, handler in zip(labels[:5],("begin_media_submission","show_approved_gallery","begin_review","admin_panel","show_trips")):
+                for current in (label,bot.MENU_ALIASES.get(label,label)):
+                    u=mock_update(current)
+                    with patch.object(bot,handler,AsyncMock()) as fn:
+                        await bot.handle_text(u,c)
+                        fn.assert_awaited_once()
+            for label in labels[5:]:
+                for current in (label,bot.MENU_ALIASES.get(label,label)):
+                    u=mock_update(current)
+                    await bot.handle_text(u,c)
+                    self.assertIsNotNone(u.message.reply_text.call_args.kwargs["reply_markup"])
+            for label in (ASK_BUTTON["en"],"💬 Ask PILIGRIM"):
+                u=mock_update(label)
+                await bot.handle_text(u,c)
+                self.assertIn("automated PILIGRIM MD chatbot",u.message.reply_text.call_args.args[0])
+            for label in (ASK_BUTTON[lang], "💬 Спросить PILIGRIM" if lang=="ru" else "💬 Întreabă PILIGRIM"):
+                u=mock_update(label)
+                await bot.handle_text(u,c)
+                self.assertIn("чат-бот" if lang=="ru" else "chatbotul",u.message.reply_text.call_args.args[0])
+                self.assertEqual(c.user_data["assistant_lang"],lang)
 
     async def test_no_group_or_active_flow_interception(self):
         c=SimpleNamespace(user_data={"lang":"ru"})
@@ -145,7 +185,7 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
             fn.assert_awaited_once_with("connect",token="11111111-1111-1111-1111-111111111111",chat=42)
         c.args=["ask_en"]
         await bot.start(u,c)
-        self.assertIn("automated PILIGRIM MD assistant",u.message.reply_text.call_args.args[0])
+        self.assertIn("automated PILIGRIM MD chatbot",u.message.reply_text.call_args.args[0])
         u=mock_update("🔐 Администратор",uid=bot.ADMIN_ID)
         await bot.handle_text(u,c)
         self.assertIn("Панель администратора",u.message.reply_text.call_args.args[0])
