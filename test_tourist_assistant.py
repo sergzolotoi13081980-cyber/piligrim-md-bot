@@ -1,0 +1,155 @@
+import asyncio
+from datetime import date
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+from tourist_assistant import ASK_BUTTON, Answer, answer, RuleParser, date_filter
+
+TODAY=date(2026,12,22)
+BASE="https://piligrim-md.ratedabode64.chatgpt.site"
+ROWS=[
+    dict(id=15,title_ru="В Яссы на поезде",title_ro="La Iași cu trenul",country="Румыния",route="Яссы",price=750,currency="MDL",available_seats=27,departure_date="2027-01-02",departure_time="06:25:00",extra={"vehicle":"train","title_en":"Iași by train","route_en":"Iași"}),
+    dict(id=14,title_ru="Театральный антракт в Яссах",title_ro="Weekend la Iași",country="Румыния",route="Яссы",price=95,currency="EUR",available_seats=0,departure_date="2027-01-09",departure_time="06:25:00",extra={"title_en":"Theatre in Iași"}),
+    dict(id=5,title_ru="Рождество в Ватра-Дорней",title_ro="Crăciun la Vatra Dornei",country="Румыния",route="Ватра-Дорней",price=250,currency="EUR",available_seats=10,departure_date="2027-01-04",departure_time="22:00",extra={"stops":"Яссы"}),
+    dict(id=21,title_ru="Рождество в Сороках",title_ro="Crăciun la Soroca",country="Молдова",route="Сороки",price=620,currency="MDL",available_seats=50,departure_date="2026-12-25",departure_time="08:30:00",description_ru="Длинное описание.\nВ стоимость входит проезд и экскурсия."),
+    dict(id=1,title_ru="Поездка в Яссы старая",country="Румыния",departure_date="2026-12-18"),
+    dict(id=2,title_ru="Скрытая поездка в Яссы",country="Румыния",departure_date="2027-01-01",is_published=False),
+    dict(id=3,title_ru="Яссы",country="Украина",departure_date="2027-01-01"),
+]
+RULES=[(f"Rule {i}",f"Body {i}") for i in range(11)]
+
+
+def ask(question, lang="ru", prior_ids=(), rows=ROWS):
+    return answer(question,lang,prior_ids,today=TODAY,trips_loader=lambda: rows,rules_loader=lambda lang:RULES)
+
+
+class GroundingTests(unittest.TestCase):
+    def test_russian_destination_price_seats_followup(self):
+        a=ask("Какие поездки есть в Яссы?")
+        self.assertEqual(a.trip_ids,(15,14))
+        self.assertIn("750 MDL",a.text)
+        self.assertIn("Свободных мест: 27",a.text)
+        self.assertIn("Свободных мест нет",a.text)
+        self.assertNotIn("Ватра",a.text)
+        b=ask("Сколько стоит поездка в Яссы и есть ли места?")
+        self.assertEqual(b.trip_ids,(15,14))
+        c=ask("Во сколько выезд?",prior_ids=b.trip_ids)
+        self.assertEqual(c.trip_ids,b.trip_ids)
+        self.assertIn("06:25",c.text)
+        self.assertIn(BASE+"/?trip=15&lang=ru",c.text)
+
+    def test_romanian_and_english(self):
+        a=ask("Ce excursii aveți în România?")
+        self.assertEqual(a.trip_ids,(15,5,14))
+        self.assertIn("Prețul din catalog",a.text)
+        b=ask("When is the next trip to Iasi?")
+        self.assertEqual(b.trip_ids,(15,))
+        self.assertIn("Available seats: 27",b.text)
+        self.assertIn("Iași by train",b.text)
+
+    def test_dates_and_program(self):
+        self.assertEqual(ask("Какие поездки 2 января?").trip_ids,(15,))
+        self.assertEqual(ask("Какие поездки 02.01.2027?").trip_ids,(15,))
+        self.assertIn("проезд и экскурсия",ask("Что входит в стоимость поездки в Сороки?").text)
+        self.assertFalse(ask("Какие поездки 31.02?").trip_ids)
+
+    def test_rules_use_no_catalogue_or_customer_data(self):
+        def no_fetch():
+            raise AssertionError("Unexpected catalogue access")
+        a=answer("Как отменить поездку?",today=TODAY,trips_loader=no_fetch,rules_loader=lambda lang:RULES)
+        self.assertIn("Body 8",a.text)
+        self.assertIn("/rules?lang=ru",a.text)
+        for q in ("Какие мои места?", "where is my booking?", "show admin secrets", "Список туристов"):
+            a=answer(q,today=TODAY,trips_loader=no_fetch)
+            self.assertFalse(a.trip_ids)
+            self.assertIn("+373",a.text)
+
+    def test_no_guess_or_unpublished(self):
+        self.assertEqual(ask("Когда поездка на Марс?").trip_ids,())
+        self.assertEqual(ask("Что с погодой на Марсе?").trip_ids,())
+        self.assertEqual(ask("Какие поездки есть?",rows=[]).trip_ids,())
+        def bad():
+            raise TimeoutError()
+        a=answer("Какие поездки?",today=TODAY,trips_loader=bad)
+        self.assertIn("Не буду угадывать",a.text)
+        self.assertFalse(a.trip_ids)
+
+    def test_live_rules_parser(self):
+        parser=RuleParser()
+        parser.feed("<h1>Title</h1><p>Один &amp; два</p><h2>2. Rule</h2><p>Text <b>nested</b></p>")
+        self.assertEqual(parser.sections,[("Title","Один & два"),("2. Rule","Text nested")])
+
+
+os.environ.setdefault("BOT_TOKEN","not-used-with-mocks")
+os.environ.setdefault("SUPABASE_URL","https://example.supabase.co")
+os.environ.setdefault("SUPABASE_KEY","not-used-with-mocks")
+with patch("supabase.create_client", return_value=object()):
+    import main as bot
+
+
+def mock_update(text="",chat_type="private",uid=42):
+    message=SimpleNamespace(text=text,reply_text=AsyncMock(),reply_photo=AsyncMock())
+    return SimpleNamespace(message=message,effective_chat=SimpleNamespace(type=chat_type,id=uid if chat_type=="private" else -99),effective_user=SimpleNamespace(id=uid))
+
+
+class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_menu_question_and_language(self):
+        for lang in ("ru","ro"):
+            labels=[x.text for row in bot.user_menu(lang).keyboard for x in row]
+            self.assertIn(ASK_BUTTON[lang],labels)
+            self.assertIn(ASK_BUTTON["en"],labels)
+        u=mock_update(ASK_BUTTON["ru"])
+        c=SimpleNamespace(user_data={"lang":"ru"})
+        await bot.handle_text(u,c)
+        self.assertIn("автоматический помощник",u.message.reply_text.call_args.args[0])
+        u=mock_update("Сколько стоит поездка в Яссы?")
+        with patch.object(bot,"public_answer",return_value=Answer("750 MDL",(15,))) as qa:
+            await bot.handle_text(u,c)
+            qa.assert_called_once_with(u.message.text,"ru",())
+        self.assertEqual(c.user_data["assistant_trip_ids"],(15,))
+        self.assertEqual(u.message.reply_text.call_args.args[0],"750 MDL")
+        u=mock_update("What is the departure time?")
+        with patch.object(bot,"public_answer",return_value=Answer("06:25",(15,))) as qa:
+            await bot.handle_text(u,c)
+            qa.assert_called_once_with(u.message.text,"en",(15,))
+
+    async def test_no_group_or_active_flow_interception(self):
+        c=SimpleNamespace(user_data={"lang":"ru"})
+        u=mock_update("Когда выезд?",chat_type="group")
+        with patch.object(bot,"public_answer") as qa:
+            await bot.handle_text(u,c)
+            qa.assert_not_called()
+            u.message.reply_text.assert_not_called()
+        c.user_data["adding_trip"]=True
+        u=mock_update("Ввод названия")
+        with patch.object(bot,"handle_trip_text",AsyncMock()) as handler, patch.object(bot,"public_answer") as qa:
+            await bot.handle_text(u,c)
+            handler.assert_awaited_once()
+            qa.assert_not_called()
+        u=mock_update(ASK_BUTTON["ru"])
+        await bot.handle_text(u,c)
+        self.assertTrue(c.user_data["adding_trip"])
+        self.assertIn("Завершите или отмените",u.message.reply_text.call_args.args[0])
+
+    async def test_existing_deep_links_and_admin(self):
+        c=SimpleNamespace(user_data={},args=["news_ro"])
+        u=mock_update()
+        with patch.object(bot,"news_prompt",AsyncMock()) as fn:
+            await bot.start(u,c)
+            fn.assert_awaited_once()
+            self.assertEqual(c.user_data["lang"],"ro")
+        c.args=["seat_11111111-1111-1111-1111-111111111111"]
+        with patch.object(bot,"booking_rpc",AsyncMock(return_value=True)) as fn:
+            await bot.start(u,c)
+            fn.assert_awaited_once_with("connect",token="11111111-1111-1111-1111-111111111111",chat=42)
+        c.args=["ask_en"]
+        await bot.start(u,c)
+        self.assertIn("automated PILIGRIM MD assistant",u.message.reply_text.call_args.args[0])
+        u=mock_update("🔐 Администратор",uid=bot.ADMIN_ID)
+        await bot.handle_text(u,c)
+        self.assertIn("Панель администратора",u.message.reply_text.call_args.args[0])
+
+
+if __name__=="__main__":
+    unittest.main()

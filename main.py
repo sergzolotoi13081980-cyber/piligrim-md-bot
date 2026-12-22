@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from flask import Flask
 from supabase import create_client
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from tourist_assistant import ASK_BUTTON, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     ContextTypes, filters,
@@ -56,6 +57,7 @@ def user_menu(lang="ru"):
     if lang == "ro":
         return keyboard([
             ["🌍 Excursii", "🇷🇺 Русский"],
+            [ASK_BUTTON["ro"], ASK_BUTTON["en"]],
             ["📞 Contacte", "🔐 Administrator"],
             ["🌐 Rețele sociale"],
             ["📸 Foto și video de la turiști"],
@@ -64,6 +66,7 @@ def user_menu(lang="ru"):
         ])
     return keyboard([
         ["🌍 Поездки", "🇷🇴 Română"],
+        [ASK_BUTTON["ru"], ASK_BUTTON["en"]],
         ["📞 Контакты", "🔐 Администратор"],
         ["🌐 Наши социальные сети"],
         ["📸 Фото и видео туристов"],
@@ -131,6 +134,8 @@ def clear_community(context):
 def clear_drafts(context):
     clear_trip(context)
     clear_community(context)
+    for key in ('assistant_lang', 'assistant_trip_ids'):
+        context.user_data.pop(key, None)
 
 def lang_of(context):
     return context.user_data.get("lang", "ru")
@@ -178,6 +183,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args and context.args[0] in ("news_ru", "news_ro"):
         context.user_data["lang"] = context.args[0][-2:]
         await news_prompt(update, context)
+        return
+    if context.args and context.args[0] in ("ask_ru", "ask_ro", "ask_en"):
+        await begin_assistant(update, context, context.args[0][-2:])
         return
     await send_welcome(update, context)
 
@@ -542,6 +550,52 @@ async def show_trips(update, context, admin=False):
         logger.exception("Ошибка загрузки поездок")
         await update.message.reply_text("Nu am putut încărca excursiile." if ro else "Не удалось загрузить поездки. Проверьте подключение к базе данных.")
 
+# -------------------- ПУБЛИЧНЫЙ ПОМОЩНИК --------------------
+async def begin_assistant(update, context, lang=None):
+    # Group chats never receive automatic tourist answers. Existing flows keep priority.
+    if update.effective_chat.type != "private" or update.effective_chat.id != update.effective_user.id:
+        return
+    if context.user_data.get("adding_trip") or context.user_data.get("community_step"):
+        await update.message.reply_text(
+            "Terminați sau anulați acțiunea curentă înainte de a adresa o întrebare. / "
+            "Завершите или отмените текущее действие перед тем, как задать вопрос."
+        )
+        return
+    lang = lang or context.user_data.get("assistant_lang") or lang_of(context)
+    context.user_data["assistant_lang"] = lang
+    context.user_data.pop("assistant_trip_ids", None)
+    await update.message.reply_text(INTRO[lang], reply_markup=user_menu(lang_of(context)),
+                                    disable_web_page_preview=True)
+
+
+async def handle_assistant_question(update, context, text):
+    if update.effective_chat.type != "private" or update.effective_chat.id != update.effective_user.id:
+        return
+    lang = question_language(text, context.user_data.get("assistant_lang") or lang_of(context))
+    try:
+        result = await asyncio.to_thread(
+            public_answer, text, lang, context.user_data.get("assistant_trip_ids", ())
+        )
+    except Exception:
+        # Never log a customer's question, which might contain personal information.
+        logger.warning("Public assistant could not build an answer")
+        context.user_data.pop("assistant_trip_ids", None)
+        await update.message.reply_text(ASSIST_TEXT[lang]["unavailable"] + "\n\n" + assistant_contact(lang),
+                                        reply_markup=user_menu(lang_of(context)), disable_web_page_preview=True)
+        return
+    context.user_data["assistant_lang"] = lang
+    context.user_data["assistant_trip_ids"] = result.trip_ids
+    await update.message.reply_text(result.text, reply_markup=user_menu(lang_of(context)),
+                                    disable_web_page_preview=True)
+
+
+async def ask_command(update, context):
+    if context.user_data.get("adding_trip") or context.user_data.get("community_step") or not context.args:
+        await begin_assistant(update, context)
+    else:
+        await handle_assistant_question(update, context, " ".join(context.args))
+
+
 # -------------------- ОБРАБОТКА ТЕКСТА --------------------
 async def admin_panel(update, context):
     if update.effective_user.id != ADMIN_ID:
@@ -565,6 +619,10 @@ async def handle_text(update, context):
         return
     if msg in ("🇷🇴 Română", "🇷🇺 Русский"):
         await change_language(update, context)
+        return
+    if msg in ASK_BUTTON.values():
+        selected = next(lang for lang, label in ASK_BUTTON.items() if label == msg)
+        await begin_assistant(update, context, selected)
         return
     if msg in ("🔐 Администратор", "🔐 Administrator"):
         await admin_panel(update, context)
@@ -636,7 +694,7 @@ async def handle_text(update, context):
             reply_markup=call_menu(lang),
         )
         return
-    await update.message.reply_text("Alegeți o opțiune din meniu." if lang == "ro" else "Выберите нужный пункт меню.", reply_markup=user_menu(lang))
+    await handle_assistant_question(update, context, msg)
 
 # -------------------- ЗАЯВКИ С САЙТА --------------------
 BOOKING_PANEL = "https://piligrim-md.ratedabode64.chatgpt.site/admin#orders"
@@ -1063,13 +1121,14 @@ def main():
     application.add_handler(CommandHandler("unsubscribe", news_cancel))
     application.add_handler(CallbackQueryHandler(news_answer, pattern=r"^(news_(ru|ro)_.+|stopnews_(ru|ro))$"))
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("ask", ask_command))
     application.add_handler(CommandHandler("admin", admin_panel))
     application.add_handler(CallbackQueryHandler(show_company_contact, pattern=r"^show_company_contact$"))
     application.add_handler(CallbackQueryHandler(handle_rating_and_moderation, pattern=r"^(rating_[1-5]|moderate_(approve|reject)_\d+)$"))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(MessageHandler(filters.VIDEO, handle_video))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    logger.info("PILIGRIM MD bot is starting...")
+    logger.info("PILIGRIM MD bot is starting; public website assistant enabled (RU/RO/EN).")
     application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
