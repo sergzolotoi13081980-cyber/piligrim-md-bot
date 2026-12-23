@@ -6,6 +6,8 @@ import logging
 import math
 from pathlib import Path
 from threading import Thread
+from functools import partial
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from urllib.request import Request, build_opener
@@ -86,8 +88,7 @@ def user_menu(lang="ru", owner=False):
             ["📸 Foto/video", "🏆 Galerie", "⭐ Evaluare"],
             ["🌐 Rețele", "🇷🇺 Русский", ASK_BUTTON["en"]],
         ]
-        if owner:
-            rows[1].append("🔐 Admin")
+        rows[1].append("🔐 Admin" if owner else "🔔 Abonare")
     else:
         rows = [
             [ASK_BUTTON["ru"]],
@@ -95,8 +96,7 @@ def user_menu(lang="ru", owner=False):
             ["📸 Фото/видео", "🏆 Галерея", "⭐ Оценить"],
             ["🌐 Соцсети", "🇷🇴 Română", ASK_BUTTON["en"]],
         ]
-        if owner:
-            rows[1].append("🔐 Админ")
+        rows[1].append("🔐 Админ" if owner else "🔔 Подписка")
     return keyboard(rows)
 
 
@@ -190,6 +190,8 @@ async def send_welcome(update, context, with_call=True, with_logo=True):
     lang = lang_of(context)
     now = datetime.now(LOCAL_TZ)
     greeting = welcome_text(lang, now)
+    if not is_owner_chat(update):
+        greeting += ("\n\n🔔 Abonare: primiți automat excursiile noi." if lang == "ro" else "\n\n🔔 Подписка: получайте новые поездки автоматически.")
     menu = main_menu_for(update, lang)
     sent_logo = False
     if with_logo and LOGO_PATH.is_file():
@@ -822,6 +824,9 @@ async def handle_text(update, context):
     if msg in ASK_BUTTON_ALIASES:
         await begin_assistant(update, context, ASK_BUTTON_ALIASES[msg])
         return
+    if msg in ("🔔 Подписка", "🔔 Abonare"):
+        await news_prompt(update, context)
+        return
     if msg in ("🔐 Администратор", "🔐 Administrator"):
         await admin_panel(update, context)
         return
@@ -1167,12 +1172,12 @@ async def growth(op, **payload):
 
 
 async def news_prompt(update, context):
-    if update.effective_chat.type != "private":
+    if update.effective_chat.type != "private" or update.effective_chat.id != update.effective_user.id:
         return
     lang = context.user_data.get("lang", "ru")
     ro = lang == "ro"
-    text = ("Primești mesaje de la PILIGRIM MD despre excursiile noi. Alege o destinație. Te poți dezabona cu /unsubscribe."
-            if ro else "Присылать сообщения от PILIGRIM MD о новых поездках? Выберите направление. Отписка в любой момент через /unsubscribe.")
+    text = ("🔔 Primește automat excursiile noi de la PILIGRIM MD, cu fotografie, program și preț. Alege toate destinațiile sau o destinație preferată. Te poți dezabona oricând cu butonul «Dezabonare»."
+            if ro else "🔔 Получайте новые поездки PILIGRIM MD автоматически, с фото, программой и ценой. Выберите все направления или любимое направление. Отписаться можно в любой момент кнопкой «Отписаться».")
     buttons = [[InlineKeyboardButton("Toate destinațiile" if ro else "Все направления", callback_data=f"news_{lang}_all")]]
     try:
         def countries():
@@ -1205,8 +1210,9 @@ async def news_answer(update, context):
             if not ok:
                 result = "Abonări suspendate." if ro else "Подписка временно приостановлена."
             else:
-                result = ("Abonare activă · " if ro else "Подписка оформлена · ") + (region or ("toate destinațiile" if ro else "все направления")) + "\n/subscribe · /unsubscribe"
-        await q.edit_message_text(result)
+                result = ("Abonare activă · " if ro else "Подписка оформлена · ") + (region or ("toate destinațiile" if ro else "все направления")) + "\n" + ("Poți modifica sau opri abonamentul oricând." if ro else "Изменить или отключить подписку можно в любое время.")
+        markup = None if parts[0] == "stopnews" or not ok else InlineKeyboardMarkup([[InlineKeyboardButton("Dezabonare" if ro else "Отписаться", callback_data=f"stopnews_{parts[1]}")]])
+        await q.edit_message_text(result, reply_markup=markup)
     except Exception:
         await q.message.reply_text("Повторите позже / Încercați mai târziu.")
 
@@ -1217,8 +1223,60 @@ async def news_cancel(update, context):
         await update.message.reply_text("Подписка отключена. / Abonamentul a fost oprit.")
 
 
+async def new_trip_notice(bot, row):
+    """Send the same photo and full original programme as the public catalogue.
+    Only rows leased by the existing opt-in notification queue reach this function.
+    """
+    lang = "ro" if row.get("lang") == "ro" else "ru"
+    ro = lang == "ro"
+    trip_id = int(row["trip"])
+    try:
+        rows = await asyncio.to_thread(current_trips)
+    except Exception:
+        rows = await asyncio.to_thread(database_trips, False)
+    trip = next((t for t in upcoming(rows, datetime.now(LOCAL_TZ).date())
+                 if t["id"] == trip_id and (t.get("available_seats") or 0) > 0), None)
+    if trip is None:
+        # Publication might have been withdrawn while the queued item was leased.
+        # Do not announce unavailable or unpublished trips.
+        return False
+    header, description = trip_card(trip, lang)
+    header = ("🔔 Excursie nouă · PILIGRIM MD" if ro else "🔔 Новая поездка · PILIGRIM MD") + "\n\n" + header
+    link = f"{SITE_BASE}/?trip={trip_id}&lang={lang}&src=telegram"
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Detalii și înscriere" if ro else "Подробнее и запись", url=link)],
+        [InlineKeyboardButton("Dezabonare" if ro else "Отписаться", callback_data="stopnews_" + lang)],
+    ])
+    # Bind the common photo renderer to this subscriber's private chat.
+    message = SimpleNamespace(reply_photo=partial(bot.send_photo, chat_id=row["chat"]),
+                              reply_text=partial(bot.send_message, chat_id=row["chat"]))
+    caption = next(message_chunks(header, 1000))
+    has_photo = await show_trip_photo(message, trip, caption)
+    if not has_photo or caption != header:
+        await telegram_send(message.reply_text, text=header, disable_web_page_preview=True)
+    chunks = list(message_chunks(description)) or ["Detalii pe site." if ro else "Подробности на сайте."]
+    for index, chunk in enumerate(chunks):
+        await telegram_send(message.reply_text, text=chunk, disable_web_page_preview=True,
+                            reply_markup=markup if index == len(chunks) - 1 else None)
+    return True
+
+
+async def deliver_news_row(bot, row):
+    from telegram.error import Forbidden
+    try:
+        delivered = await new_trip_notice(bot, row)
+    except Forbidden:
+        # Telegram users who blocked or stopped the bot must not receive messages.
+        await growth("cancel", chat=row["chat"])
+        return False
+    if delivered:
+        await growth("ack", chat=row["chat"], trip=row["trip"])
+        logger.info("New trip notification delivered: trip=%s", row["trip"])
+    return delivered
+
+
 async def news_loop(bot):
-    from telegram.error import Forbidden, RetryAfter
+    from telegram.error import RetryAfter
     ready = False
     while True:
         try:
@@ -1227,20 +1285,9 @@ async def news_loop(bot):
                 ready = True
             row = await growth("next")
             if not row:
-                await asyncio.sleep(45)
+                await asyncio.sleep(15)
                 continue
-            ro = row["lang"] == "ro"
-            title = (row.get("title_ro") if ro else None) or row["title_ru"]
-            msg = ("Excursie nouă" if ro else "Новая поездка") + " · PILIGRIM MD\n" + title[:240] + "\n" + str(row["departure_date"]) + "\n" + str(row["price"]) + " " + (row.get("currency") or "MDL")
-            link = f"https://piligrim-md.ratedabode64.chatgpt.site/?trip={row['trip']}&lang={row['lang']}&src=telegram"
-            kb = [[InlineKeyboardButton("Vezi excursia" if ro else "Посмотреть поездку", url=link)],
-                  [InlineKeyboardButton("Dezabonare" if ro else "Отписаться", callback_data="stopnews_" + row["lang"])]]
-            try:
-                await bot.send_message(chat_id=row["chat"], text=msg, reply_markup=InlineKeyboardMarkup(kb))
-            except Forbidden:
-                await growth("cancel", chat=row["chat"])
-            else:
-                await growth("ack", chat=row["chat"], trip=row["trip"])
+            await deliver_news_row(bot, row)
             await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise

@@ -98,17 +98,17 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         for lang in ("ru","ro"):
             menu=bot.user_menu(lang)
             labels=[x.text for row in menu.keyboard for x in row]
-            self.assertEqual([len(row) for row in menu.keyboard],[1,2,3,3])
+            self.assertEqual([len(row) for row in menu.keyboard],[1,3,3,3])
             self.assertTrue(menu.resize_keyboard)
             self.assertTrue(menu.is_persistent)
-            self.assertEqual(len(set(labels)),9)
+            self.assertEqual(len(set(labels)),10)
             self.assertEqual(labels[0],ASK_BUTTON[lang])
             self.assertIn(ASK_BUTTON["en"],labels)
             self.assertTrue(all(len(label)<=14 for label in labels[1:]))
             routes={bot.MENU_ALIASES.get(label,label) for label in labels}
-            expected=({"🌍 Поездки","📞 Контакты","📸 Фото и видео туристов",
+            expected=({"🌍 Поездки","📞 Контакты","🔔 Подписка","📸 Фото и видео туристов",
                        "🏆 Галерея туристов","⭐ Оценить PILIGRIM MD","🌐 Наши социальные сети","🇷🇴 Română"}
-                      if lang=="ru" else {"🌍 Excursii","📞 Contacte",
+                      if lang=="ru" else {"🌍 Excursii","📞 Contacte","🔔 Abonare",
                        "📸 Foto și video de la turiști","🏆 Galeria turiștilor","⭐ Evaluați PILIGRIM MD",
                        "🌐 Rețele sociale","🇷🇺 Русский"})
             self.assertEqual(routes- {ASK_BUTTON[lang],ASK_BUTTON["en"]},expected)
@@ -145,7 +145,7 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         c=SimpleNamespace(user_data={"lang":"ru"},args=[])
         await bot.greet_on_first_interaction(u,c)
         self.assertIn("Добро пожаловать в PILIGRIM MD",u.message.reply_text.call_args.args[0])
-        self.assertEqual([len(row) for row in u.message.reply_text.call_args.kwargs["reply_markup"].keyboard],[1,2,3,3])
+        self.assertEqual([len(row) for row in u.message.reply_text.call_args.kwargs["reply_markup"].keyboard],[1,3,3,3])
         await bot.greet_on_first_interaction(u,c)
         u.message.reply_text.assert_awaited_once()
         c.user_data={"adding_trip":True}
@@ -213,6 +213,58 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
             await bot.handle_text(u,c)
         u.message.reply_photo.assert_not_called()
         self.assertEqual(u.message.reply_text.call_args.kwargs["text"],"Детальное описание")
+
+    async def test_news_subscription_visible_and_explicit(self):
+        for lang, label in (("ru","🔔 Подписка"),("ro","🔔 Abonare")):
+            u=mock_update(label); c=SimpleNamespace(user_data={"lang":lang})
+            self.assertTrue(any(b.text==label for row in bot.user_menu(lang).keyboard for b in row))
+            with patch.object(bot,"create_client",side_effect=TimeoutError()),patch.object(bot,"growth",AsyncMock()) as growth:
+                await bot.handle_text(u,c)
+                growth.assert_not_awaited()  # Showing a CTA is not consent.
+            markup=u.message.reply_text.call_args.kwargs["reply_markup"]
+            self.assertEqual(markup.inline_keyboard[0][0].callback_data,f"news_{lang}_all")
+            q=SimpleNamespace(data=f"news_{lang}_all",answer=AsyncMock(),edit_message_text=AsyncMock(),message=u.message)
+            u.callback_query=q
+            with patch.object(bot,"growth",AsyncMock(return_value=True)) as growth:
+                await bot.news_answer(u,c)
+                growth.assert_awaited_once_with("subscribe",chat=42,lang=lang,region="")
+            self.assertEqual(q.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data,f"stopnews_{lang}")
+            q.data=f"stopnews_{lang}"
+            with patch.object(bot,"growth",AsyncMock(return_value=True)) as growth:
+                await bot.news_answer(u,c)
+                growth.assert_awaited_once_with("cancel",chat=42)
+
+    async def test_news_full_photo_program_and_ack(self):
+        trip=dict(ROWS[0],departure_date="2099-01-02",site_cover="f5c958a1-bc3e-42bc-8954-2bf14041b25f",
+                  description_ru="Полная программа\n" + ("🎄 Интересная экскурсия\n"*240),
+                  description_ro="Program românesc complet")
+        for lang in ("ru","ro"):
+            row={"trip":trip["id"],"chat":42,"lang":lang}
+            api=SimpleNamespace(send_photo=AsyncMock(return_value=SimpleNamespace(photo=[])),send_message=AsyncMock())
+            with patch.object(bot,"current_trips",return_value=[trip]),patch.object(bot,"download_cover",return_value=(b"image","cover.jpg")),patch.object(bot,"growth",AsyncMock()) as growth:
+                self.assertTrue(await bot.deliver_news_row(api,row))
+                growth.assert_awaited_once_with("ack",chat=42,trip=trip["id"])
+            api.send_photo.assert_awaited_once()
+            self.assertEqual(api.send_photo.call_args.kwargs["chat_id"],42)
+            self.assertIn("06:25",api.send_photo.call_args.kwargs["caption"])
+            self.assertIn("Новая поездка" if lang=="ru" else "Excursie nouă",api.send_photo.call_args.kwargs["caption"])
+            self.assertEqual("".join(call.kwargs["text"] for call in api.send_message.call_args_list),trip["description_"+lang])
+            kb=api.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+            self.assertIn("src=telegram",kb[0][0].url)
+            self.assertEqual(kb[1][0].callback_data,"stopnews_"+lang)
+
+    async def test_news_never_sends_hidden_soldout_or_blocked(self):
+        from telegram.error import Forbidden
+        row={"trip":15,"chat":42,"lang":"ru"}
+        api=SimpleNamespace(send_photo=AsyncMock(),send_message=AsyncMock())
+        for trip in (dict(ROWS[0],departure_date="2099-01-02",is_published=False),dict(ROWS[0],departure_date="2099-01-02",available_seats=0)):
+            with patch.object(bot,"current_trips",return_value=[trip]),patch.object(bot,"growth",AsyncMock()) as growth:
+                self.assertFalse(await bot.deliver_news_row(api,row))
+                growth.assert_not_awaited()
+        api.send_message.assert_not_awaited(); api.send_photo.assert_not_awaited()
+        with patch.object(bot,"new_trip_notice",AsyncMock(side_effect=Forbidden("blocked"))),patch.object(bot,"growth",AsyncMock()) as growth:
+            self.assertFalse(await bot.deliver_news_row(api,row))
+            growth.assert_awaited_once_with("cancel",chat=42)
 
     async def test_compact_and_cached_buttons(self):
         for lang, labels in (
