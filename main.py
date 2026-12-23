@@ -8,13 +8,15 @@ from pathlib import Path
 from threading import Thread
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+from urllib.request import Request, build_opener
 
 from flask import Flask
 from supabase import create_client
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton,
                       BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats,
-                      BotCommandScopeChat, MenuButtonDefault, MenuButtonCommands)
-from tourist_assistant import ASK_BUTTON, ASK_BUTTON_ALIASES, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact
+                      BotCommandScopeChat, MenuButtonDefault, MenuButtonCommands, InputFile)
+from telegram.error import RetryAfter
+from tourist_assistant import ASK_BUTTON, ASK_BUTTON_ALIASES, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact, BASE as SITE_BASE, NoRedirect, current_trips, upcoming
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     ContextTypes, filters,
@@ -572,42 +574,179 @@ async def handle_trip_text(update, context, msg):
     await ask_trip_question(update, context)
 
 # -------------------- СПИСОК ПОЕЗДОК --------------------
-async def show_trips(update, context, admin=False):
-    lang = lang_of(context)
-    ro = lang == "ro" and not admin
+# The website now stores its cover images in site_cover instead of photo_urls.
+# Fetch only the fixed public cover endpoint; don't follow arbitrary redirects.
+_cover_file_ids = {}
+
+
+def cover_url(trip):
+    cover = str(trip.get("site_cover") or "")
+    if re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", cover):
+        return SITE_BASE + "/cover/" + cover
+    return None
+
+
+def download_cover(url):
+    request = Request(url, headers={"User-Agent": "PiligrimTelegramBot/1.0", "Accept": "image/*"})
+    with build_opener(NoRedirect()).open(request, timeout=10) as response:
+        kind = response.headers.get_content_type()
+        data = response.read(10_000_001)
+    if not data or len(data) > 10_000_000 or kind not in ("image/jpeg", "image/png"):
+        raise ValueError("Invalid or unsupported cover image")
+    return data, "cover.jpg" if kind == "image/jpeg" else "cover.png"
+
+
+def trip_value(trip, key, lang):
+    extra = trip.get("extra") or {}
+    return str((extra.get(key + "_en") if lang == "en" else None) or
+               trip.get(key + "_" + lang) or trip.get(key + "_ru") or
+               trip.get(key + "_ro") or "")
+
+
+def trip_card(trip, lang):
+    ro = lang == "ro"
+    title = trip_value(trip, "title", lang) or ("Excursie" if ro else "Поездка")
+    description = trip_value(trip, "description", lang)
+    price = trip.get("price")
+    if isinstance(price, float) and price.is_integer():
+        price = int(price)
+    date = str(trip.get("departure_date") or "")
     try:
-        query = db.table("trips").select("*")
-        if not admin:
-            query = query.eq("is_published", True)
-        trips = query.order("departure_date").execute().data or []
+        date = datetime.fromisoformat(date).strftime("%d.%m.%Y")
+    except ValueError:
+        pass
+    time = str(trip.get("departure_time") or "")[:5]
+    header = [f"✈️ {title}"]
+    for value, label in (
+        (trip.get("country"), "🌍 Țara" if ro else "🌍 Страна"),
+        (trip_value(trip, "route", lang) or trip.get("route"), "🗺 Traseu" if ro else "🗺 Маршрут"),
+        (" · ".join(x for x in (date, time) if x), "📅 Data și ora" if ro else "📅 Дата и время"),
+        (f"{price} {trip.get('currency') or 'MDL'}" if price is not None else "", "💰 Preț" if ro else "💰 Цена"),
+        (trip.get("available_seats"), "👥 Locuri disponibile" if ro else "👥 Свободных мест"),
+    ):
+        if value is not None and value != "":
+            header.append(f"{label}: {value}")
+    return "\n".join(header), description
+
+
+def message_chunks(text, limit=3800):
+    # Conservative UTF-16 length limit; preserve all paragraphs and characters.
+    while len(text.encode("utf-16-le")) // 2 > limit:
+        size = 0
+        end = 0
+        for end, char in enumerate(text):
+            size += 2 if ord(char) > 0xFFFF else 1
+            if size > limit:
+                break
+        line = text.rfind("\n", 0, end)
+        cut = line + 1 if line >= end // 2 else end
+        yield text[:cut]
+        text = text[cut:]
+    if text:
+        yield text
+
+
+async def telegram_send(method, **kwargs):
+    # Telegram can temporarily rate-limit a long catalogue.
+    for attempt in range(3):
+        try:
+            return await method(**kwargs)
+        except RetryAfter as exc:
+            if attempt == 2:
+                raise
+            delay = exc.retry_after
+            await asyncio.sleep((delay.total_seconds() if hasattr(delay, "total_seconds") else delay) + 1)
+
+
+async def show_trip_photo(message, trip, caption):
+    url = cover_url(trip)
+    if url:
+        # A file_id from Telegram avoids a repeated upload for every visitor.
+        try:
+            if url in _cover_file_ids:
+                result = await telegram_send(message.reply_photo, photo=_cover_file_ids[url], caption=caption)
+            else:
+                # Upload actual website bytes so Telegram does not need to fetch the site.
+                try:
+                    data, filename = await asyncio.to_thread(download_cover, url)
+                    photo = InputFile(data, filename=filename)
+                except Exception:
+                    photo = url
+                result = await telegram_send(message.reply_photo, photo=photo, caption=caption)
+            if getattr(result, "photo", None):
+                if len(_cover_file_ids) >= 128:
+                    _cover_file_ids.clear()
+                _cover_file_ids[url] = result.photo[-1].file_id
+            return True
+        except RetryAfter:
+            raise
+        except Exception as exc:
+            _cover_file_ids.pop(url, None)
+            logger.warning("Unable to send current trip cover id=%s (%s)", trip.get("id"), type(exc).__name__)
+    # Preserve the legacy Telegram file-ID / photo URL workflow if present.
+    for photo in (trip.get("photo_urls") or [])[:2]:
+        try:
+            await telegram_send(message.reply_photo, photo=photo, caption=caption)
+            return True
+        except RetryAfter:
+            raise
+        except Exception:
+            continue
+    return False
+
+
+def database_trips(admin):
+    query = db.table("trips").select("*")
+    if not admin:
+        query = query.eq("is_published", True)
+    return query.order("departure_date").execute().data or []
+
+
+async def show_trips(update, context, admin=False):
+    lang = "ru" if admin else lang_of(context)
+    ro = lang == "ro"
+    try:
+        if admin and not is_owner_chat(update):
+            await update.message.reply_text("Доступ запрещён.")
+            return
+        if admin:
+            trips = await asyncio.to_thread(database_trips, True)
+        else:
+            try:
+                trips = await asyncio.to_thread(current_trips)
+            except Exception:
+                # Keep published trips available if the website API is temporarily offline.
+                logger.warning("Public trip catalogue unavailable; falling back to published database rows")
+                trips = await asyncio.to_thread(database_trips, False)
+            trips = upcoming(trips, datetime.now(LOCAL_TZ).date())
         if not trips:
             await update.message.reply_text("Momentan nu sunt excursii." if ro else "Пока поездок нет.")
             return
+        photos = 0
         for trip in trips:
-            title = (trip.get("title_ro") if ro else trip.get("title_ru")) or trip.get("title_ru") or "Excursie"
-            price = trip.get("price", "")
-            currency = trip.get("currency") or "MDL"
-            if isinstance(price, float) and price.is_integer():
-                price = int(price)
-            text = (
-                f"✈️ {title}\n"
-                f"🌍 {'Țara' if ro else 'Страна'}: {trip.get('country') or ''}\n"
-                f"🗺 {'Traseu' if ro else 'Маршрут'}: {trip.get('route') or ''}\n"
-                f"📅 {'Data' if ro else 'Дата'}: {trip.get('departure_date') or ''}\n"
-                f"💰 {'Preț' if ro else 'Цена'}: {price} {currency}\n"
-                f"👥 {'Locuri disponibile' if ro else 'Свободных мест'}: {trip.get('available_seats', 0)}"
-            )
-            photos = trip.get("photo_urls") or []
-            if photos:
-                try:
-                    await update.message.reply_photo(photo=photos[0], caption=text)
-                    continue
-                except Exception:
-                    logger.info("Не удалось показать фото поездки")
-            await update.message.reply_text(text)
-    except Exception:
-        logger.exception("Ошибка загрузки поездок")
-        await update.message.reply_text("Nu am putut încărca excursiile." if ro else "Не удалось загрузить поездки. Проверьте подключение к базе данных.")
+            header, description = trip_card(trip, lang)
+            # Put the photograph and key details first, then the entire original website description.
+            caption = next(message_chunks(header, 1000))
+            has_photo = await show_trip_photo(update.message, trip, caption)
+            photos += int(has_photo)
+            if not has_photo or caption != header:
+                await telegram_send(update.message.reply_text, text=header, disable_web_page_preview=True)
+            button = None
+            if not admin or trip.get("is_published"):
+                button = InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "Detalii și înscriere" if ro else "Подробнее и запись",
+                    url=f"{SITE_BASE}/?trip={trip['id']}&lang={lang}")]])
+            chunks = list(message_chunks(description))
+            if not chunks:
+                chunks = ["Detalii pe site." if ro else "Подробности на сайте."]
+            for index, chunk in enumerate(chunks):
+                await telegram_send(update.message.reply_text, text=chunk, disable_web_page_preview=True,
+                                    reply_markup=button if index == len(chunks) - 1 else None)
+        logger.info("Trip catalogue delivered: trips=%s photos=%s admin=%s", len(trips), photos, admin)
+    except Exception as exc:
+        logger.warning("Trip catalogue delivery interrupted (%s)", type(exc).__name__)
+        await update.message.reply_text("Nu am putut încărca toate excursiile. Încercați din nou." if ro else "Не удалось загрузить все поездки. Попробуйте ещё раз.")
+
 
 # -------------------- ПУБЛИЧНЫЙ ПОМОЩНИК --------------------
 async def begin_assistant(update, context, lang=None):

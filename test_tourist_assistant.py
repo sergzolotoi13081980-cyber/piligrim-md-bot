@@ -171,6 +171,49 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.set_chat_menu_button.await_args_list[1].kwargs["chat_id"],bot.ADMIN_ID)
         self.assertEqual(api.set_my_description.await_count,4)
 
+    async def test_catalog_button_restores_real_cover_and_full_description(self):
+        row=dict(ROWS[0],departure_date="2099-01-02",site_cover="f5c958a1-bc3e-42bc-8954-2bf14041b25f",
+                 description_ru="ПОЛНАЯ ПРОГРАММА\n" + ("Подробности экскурсии 🎄\n" * 220),
+                 description_ro="Programul complet al excursiei",photo_urls=[])
+        for lang, label, desc in (("ru","🌍 Поездки",row["description_ru"]),("ro","🌍 Excursii",row["description_ro"])):
+            u=mock_update(label); c=SimpleNamespace(user_data={"lang":lang})
+            u.message.reply_photo.return_value=SimpleNamespace(photo=[])
+            events=[]
+            async def photo(**kw):
+                events.append(("photo",kw))
+                return SimpleNamespace(photo=[])
+            async def message(**kw):
+                events.append(("text",kw))
+            u.message.reply_photo.side_effect=photo
+            u.message.reply_text.side_effect=message
+            with patch.object(bot,"current_trips",return_value=[row,dict(row,id=999,is_published=False),dict(row,id=1000,departure_date="2000-01-01")]), \
+                 patch.object(bot,"download_cover",return_value=(b"image","cover.jpg")) as download:
+                await bot.handle_text(u,c)
+            download.assert_called_once_with(bot.SITE_BASE+"/cover/"+row["site_cover"])
+            self.assertEqual(events[0][0],"photo")
+            self.assertIn("06:25",events[0][1]["caption"])
+            self.assertIn("750 MDL",events[0][1]["caption"])
+            self.assertEqual("".join(e[1]["text"] for e in events[1:]),desc)
+            self.assertTrue(all(len(e[1]["text"].encode("utf-16-le"))//2<=3800 for e in events[1:]))
+            self.assertIn("trip=15",events[-1][1]["reply_markup"].inline_keyboard[0][0].url)
+
+    async def test_catalog_fallback_and_no_fake_images(self):
+        row=dict(ROWS[0],departure_date="2099-01-02",site_cover="bad-url",description_ru="Детальное описание",photo_urls=["legacy-file-id"])
+        u=mock_update("🌍 Поездки")
+        c=SimpleNamespace(user_data={"lang":"ru"})
+        u.message.reply_photo.return_value=SimpleNamespace(photo=[])
+        with patch.object(bot,"current_trips",side_effect=TimeoutError()),patch.object(bot,"database_trips",return_value=[row]) as fallback:
+            await bot.handle_text(u,c)
+        fallback.assert_called_once_with(False)
+        self.assertEqual(u.message.reply_photo.call_args.kwargs["photo"],"legacy-file-id")
+        self.assertEqual(u.message.reply_text.call_args.kwargs["text"],"Детальное описание")
+        self.assertIsNone(bot.cover_url(row))
+        u=mock_update("🌍 Поездки")
+        with patch.object(bot,"current_trips",return_value=[dict(row,photo_urls=[])]):
+            await bot.handle_text(u,c)
+        u.message.reply_photo.assert_not_called()
+        self.assertEqual(u.message.reply_text.call_args.kwargs["text"],"Детальное описание")
+
     async def test_compact_and_cached_buttons(self):
         for lang, labels in (
             ("ru",("📸 Фото/видео","🏆 Галерея","⭐ Оценить","🔐 Админ","🌍 Поездки","🌐 Соцсети","📞 Контакты")),
