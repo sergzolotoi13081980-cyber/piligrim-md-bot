@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime, timezone
 import os
 from types import SimpleNamespace
 import unittest
@@ -98,17 +98,17 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         for lang in ("ru","ro"):
             menu=bot.user_menu(lang)
             labels=[x.text for row in menu.keyboard for x in row]
-            self.assertEqual([len(row) for row in menu.keyboard],[1,3,3,3])
+            self.assertEqual([len(row) for row in menu.keyboard],[1,2,3,3])
             self.assertTrue(menu.resize_keyboard)
             self.assertTrue(menu.is_persistent)
-            self.assertEqual(len(set(labels)),10)
+            self.assertEqual(len(set(labels)),9)
             self.assertEqual(labels[0],ASK_BUTTON[lang])
             self.assertIn(ASK_BUTTON["en"],labels)
             self.assertTrue(all(len(label)<=14 for label in labels[1:]))
             routes={bot.MENU_ALIASES.get(label,label) for label in labels}
-            expected=({"🌍 Поездки","📞 Контакты","🔐 Администратор","📸 Фото и видео туристов",
+            expected=({"🌍 Поездки","📞 Контакты","📸 Фото и видео туристов",
                        "🏆 Галерея туристов","⭐ Оценить PILIGRIM MD","🌐 Наши социальные сети","🇷🇴 Română"}
-                      if lang=="ru" else {"🌍 Excursii","📞 Contacte","🔐 Administrator",
+                      if lang=="ru" else {"🌍 Excursii","📞 Contacte",
                        "📸 Foto și video de la turiști","🏆 Galeria turiștilor","⭐ Evaluați PILIGRIM MD",
                        "🌐 Rețele sociale","🇷🇺 Русский"})
             self.assertEqual(routes- {ASK_BUTTON[lang],ASK_BUTTON["en"]},expected)
@@ -126,6 +126,50 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot,"public_answer",return_value=Answer("06:25",(15,))) as qa:
             await bot.handle_text(u,c)
             qa.assert_called_once_with(u.message.text,"en",(15,))
+
+    async def test_owner_only_and_greeting(self):
+        for lang in ("ru", "ro"):
+            owner = bot.main_menu_for(mock_update(uid=bot.ADMIN_ID), lang)
+            guest = bot.main_menu_for(mock_update(uid=42), lang)
+            group = bot.main_menu_for(mock_update(chat_type="group", uid=bot.ADMIN_ID), lang)
+            self.assertEqual([len(row) for row in owner.keyboard], [1,3,3,3])
+            for menu in (guest, group):
+                self.assertTrue(all("🔐" not in b.text for row in menu.keyboard for b in row))
+            self.assertTrue(any("🔐" in b.text for row in owner.keyboard for b in row))
+        for hour, ru, ro in ((6,"Доброе утро","Bună dimineața"),(13,"Добрый день","Bună ziua"),
+                             (20,"Добрый вечер","Bună seara"),(1,"Здравствуйте","Bine ați venit")):
+            now=datetime(2026,12,23,hour,tzinfo=bot.LOCAL_TZ)
+            self.assertIn(ru,bot.welcome_text("ru",now))
+            self.assertIn(ro,bot.welcome_text("ro",now))
+        u=mock_update("Привет")
+        c=SimpleNamespace(user_data={"lang":"ru"},args=[])
+        await bot.greet_on_first_interaction(u,c)
+        self.assertIn("Добро пожаловать в PILIGRIM MD",u.message.reply_text.call_args.args[0])
+        self.assertEqual([len(row) for row in u.message.reply_text.call_args.kwargs["reply_markup"].keyboard],[1,2,3,3])
+        await bot.greet_on_first_interaction(u,c)
+        u.message.reply_text.assert_awaited_once()
+        c.user_data={"adding_trip":True}
+        await bot.greet_on_first_interaction(u,c)
+        u.message.reply_text.assert_awaited_once()
+        for guest in (mock_update(uid=42),mock_update(chat_type="group",uid=bot.ADMIN_ID)):
+            await bot.admin_panel(guest,c)
+            self.assertIn("Доступ запрещён",guest.message.reply_text.call_args.args[0])
+
+    async def test_telegram_native_commands_owner_only(self):
+        api=SimpleNamespace(delete_my_commands=AsyncMock(),set_my_commands=AsyncMock(),
+            set_my_description=AsyncMock(),set_chat_menu_button=AsyncMock(),
+            get_my_commands=AsyncMock(side_effect=[[], [bot.BotCommand("admin","Панель")]]))
+        await bot.configure_telegram_menu(api)
+        self.assertEqual(api.delete_my_commands.await_count,8)
+        self.assertTrue(all(call.kwargs["scope"].type in ("default","all_private_chats")
+                            for call in api.delete_my_commands.await_args_list))
+        self.assertEqual(api.set_my_commands.await_count,4)
+        for call in api.set_my_commands.await_args_list:
+            self.assertEqual(call.kwargs["scope"].chat_id,bot.ADMIN_ID)
+            self.assertIn("admin",[c.command for c in call.args[0]])
+        self.assertEqual(api.set_chat_menu_button.await_args_list[0].kwargs["menu_button"].type,"default")
+        self.assertEqual(api.set_chat_menu_button.await_args_list[1].kwargs["chat_id"],bot.ADMIN_ID)
+        self.assertEqual(api.set_my_description.await_count,4)
 
     async def test_compact_and_cached_buttons(self):
         for lang, labels in (

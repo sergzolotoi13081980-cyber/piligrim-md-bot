@@ -7,10 +7,13 @@ import math
 from pathlib import Path
 from threading import Thread
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from flask import Flask
 from supabase import create_client
-from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton,
+                      BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats,
+                      BotCommandScopeChat, MenuButtonDefault, MenuButtonCommands)
 from tourist_assistant import ASK_BUTTON, ASK_BUTTON_ALIASES, INTRO, answer as public_answer, language as question_language, TEXT as ASSIST_TEXT, contact as assistant_contact
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
@@ -67,22 +70,36 @@ MENU_ALIASES = {
     "🌐 Rețele": "🌐 Rețele sociale",
 }
 
-def user_menu(lang="ru"):
-    # Reserve a full-width row for the chatbot. All other actions fit in
-    # three compact rows; the actual button height is controlled by Telegram.
+def is_owner_chat(update):
+    return (update.effective_chat.type == "private" and
+            update.effective_chat.id == ADMIN_ID and update.effective_user.id == ADMIN_ID)
+
+
+def user_menu(lang="ru", owner=False):
+    # Customers keep the same four compact rows, with no administrator entry.
     if lang == "ro":
-        return keyboard([
+        rows = [
             [ASK_BUTTON["ro"]],
-            ["🌍 Excursii", "📞 Contacte", "🔐 Admin"],
+            ["🌍 Excursii", "📞 Contacte"],
             ["📸 Foto/video", "🏆 Galerie", "⭐ Evaluare"],
             ["🌐 Rețele", "🇷🇺 Русский", ASK_BUTTON["en"]],
-        ])
-    return keyboard([
-        [ASK_BUTTON["ru"]],
-        ["🌍 Поездки", "📞 Контакты", "🔐 Админ"],
-        ["📸 Фото/видео", "🏆 Галерея", "⭐ Оценить"],
-        ["🌐 Соцсети", "🇷🇴 Română", ASK_BUTTON["en"]],
-    ])
+        ]
+        if owner:
+            rows[1].append("🔐 Admin")
+    else:
+        rows = [
+            [ASK_BUTTON["ru"]],
+            ["🌍 Поездки", "📞 Контакты"],
+            ["📸 Фото/видео", "🏆 Галерея", "⭐ Оценить"],
+            ["🌐 Соцсети", "🇷🇴 Română", ASK_BUTTON["en"]],
+        ]
+        if owner:
+            rows[1].append("🔐 Админ")
+    return keyboard(rows)
+
+
+def main_menu_for(update, lang):
+    return user_menu(lang, owner=is_owner_chat(update))
 
 def admin_menu():
     return keyboard([
@@ -151,29 +168,57 @@ def lang_of(context):
     return context.user_data.get("lang", "ru")
 
 # -------------------- СТАРТ И ЯЗЫК --------------------
-async def send_welcome(update, context, with_call=True):
+LOCAL_TZ = ZoneInfo("Europe/Chisinau")
+
+
+def welcome_text(lang, now=None):
+    local = now.astimezone(LOCAL_TZ) if now is not None else datetime.now(LOCAL_TZ)
+    hour = local.hour
+    period = 0 if 5 <= hour < 12 else 1 if 12 <= hour < 18 else 2 if 18 <= hour < 23 else 3
+    if lang == "ro":
+        opening = ("Bună dimineața!", "Bună ziua!", "Bună seara!", "Bine ați venit!")[period]
+        wish = ("O dimineață frumoasă", "O zi minunată", "O seară plăcută", "O noapte liniștită")[period]
+        return f"{opening} ☀️ Bine ați venit la PILIGRIM MD!\n\n{wish} și călătorii pline de bucurie! Alegeți o excursie sau adresați o întrebare folosind butoanele de mai jos."
+    opening = ("Доброе утро!", "Добрый день!", "Добрый вечер!", "Здравствуйте!")[period]
+    wish = ("Прекрасного утра", "Замечательного дня", "Приятного вечера", "Спокойной ночи")[period]
+    return f"{opening} 🌍 Добро пожаловать в PILIGRIM MD!\n\n{wish} и ярких путешествий! Выберите поездку или задайте нам вопрос с помощью кнопок внизу."
+
+
+async def send_welcome(update, context, with_call=True, with_logo=True):
     lang = lang_of(context)
-    greeting = (
-        "Bine ați venit la PILIGRIM MD! ✈️\n\nCălătorii, excursii și impresii de neuitat!"
-        if lang == "ro" else
-        "Добро пожаловать в PILIGRIM MD! ✈️\n\nПутешествия, экскурсии и незабываемые впечатления!"
-    )
-    # Необязательное изображение над приветствием: logo.png рядом с main.py.
+    now = datetime.now(LOCAL_TZ)
+    greeting = welcome_text(lang, now)
+    menu = main_menu_for(update, lang)
     sent_logo = False
-    if LOGO_PATH.is_file():
+    if with_logo and LOGO_PATH.is_file():
         try:
             with LOGO_PATH.open("rb") as logo:
-                await update.message.reply_photo(photo=logo, caption=greeting, reply_markup=user_menu(lang))
+                await update.message.reply_photo(photo=logo, caption=greeting, reply_markup=menu)
             sent_logo = True
-        except Exception:
-            logger.exception("Не удалось показать логотип")
+        except Exception as exc:
+            logger.warning("Не удалось показать логотип (%s)", type(exc).__name__)
     if not sent_logo:
-        await update.message.reply_text(greeting, reply_markup=user_menu(lang))
+        await update.message.reply_text(greeting, reply_markup=menu)
+    context.user_data["last_welcome_day"] = now.date().isoformat()
     if with_call:
         text = "📞 PILIGRIM MD · +373 621 10 100"
         await update.message.reply_text(text, reply_markup=call_menu(lang))
 
+
+async def greet_on_first_interaction(update, context):
+    # Opening an existing chat produces no Telegram Bot API event.
+    # The first new message of the local day refreshes the keyboard and greeting.
+    if update.effective_chat.type != "private" or context.user_data.get("adding_trip") or context.user_data.get("community_step"):
+        return
+    if update.message.text in ("🇷🇴 Română", "🇷🇺 Русский"):
+        return  # The language handler sends the greeting itself.
+    if context.user_data.get("last_welcome_day") != datetime.now(LOCAL_TZ).date().isoformat():
+        await send_welcome(update, context, with_call=False, with_logo=False)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
     clear_drafts(context)
     context.user_data.setdefault("lang", "ru")
     if context.args and context.args[0].startswith("seat_"):
@@ -192,9 +237,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if context.args and context.args[0] in ("news_ru", "news_ro"):
         context.user_data["lang"] = context.args[0][-2:]
+        await send_welcome(update, context, with_call=False, with_logo=False)
         await news_prompt(update, context)
         return
     if context.args and context.args[0] in ("ask_ru", "ask_ro", "ask_en"):
+        if context.args[0][-2:] in ("ru", "ro"):
+            context.user_data["lang"] = context.args[0][-2:]
+        await send_welcome(update, context, with_call=False, with_logo=False)
         await begin_assistant(update, context, context.args[0][-2:])
         return
     await send_welcome(update, context)
@@ -301,7 +350,7 @@ async def save_community_submission(update, context):
     await update.message.reply_text(
         "Mulțumim! Materialul a fost salvat pentru verificare." if lang == "ro" else
         "Спасибо! Материал сохранён для проверки администратором. Без одобрения он не появится в галерее.",
-        reply_markup=user_menu(lang),
+        reply_markup=main_menu_for(update, lang),
     )
 
 async def handle_community_media(update, context):
@@ -574,7 +623,7 @@ async def begin_assistant(update, context, lang=None):
     lang = lang or context.user_data.get("assistant_lang") or lang_of(context)
     context.user_data["assistant_lang"] = lang
     context.user_data.pop("assistant_trip_ids", None)
-    await update.message.reply_text(INTRO[lang], reply_markup=user_menu(lang_of(context)),
+    await update.message.reply_text(INTRO[lang], reply_markup=main_menu_for(update, lang_of(context)),
                                     disable_web_page_preview=True)
 
 
@@ -591,11 +640,11 @@ async def handle_assistant_question(update, context, text):
         logger.warning("Public assistant could not build an answer")
         context.user_data.pop("assistant_trip_ids", None)
         await update.message.reply_text(ASSIST_TEXT[lang]["unavailable"] + "\n\n" + assistant_contact(lang),
-                                        reply_markup=user_menu(lang_of(context)), disable_web_page_preview=True)
+                                        reply_markup=main_menu_for(update, lang_of(context)), disable_web_page_preview=True)
         return
     context.user_data["assistant_lang"] = lang
     context.user_data["assistant_trip_ids"] = result.trip_ids
-    await update.message.reply_text(result.text, reply_markup=user_menu(lang_of(context)),
+    await update.message.reply_text(result.text, reply_markup=main_menu_for(update, lang_of(context)),
                                     disable_web_page_preview=True)
 
 
@@ -608,7 +657,7 @@ async def ask_command(update, context):
 
 # -------------------- ОБРАБОТКА ТЕКСТА --------------------
 async def admin_panel(update, context):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_owner_chat(update):
         await update.message.reply_text("Доступ запрещён.")
         return
     clear_drafts(context)
@@ -621,12 +670,12 @@ async def handle_text(update, context):
     lang = lang_of(context)
     if msg in ("🏠 Главное меню", "🏠 Meniul principal"):
         clear_drafts(context)
-        await update.message.reply_text("Meniul principal PILIGRIM MD" if lang == "ro" else "Главное меню PILIGRIM MD", reply_markup=user_menu(lang))
+        await update.message.reply_text("Meniul principal PILIGRIM MD" if lang == "ro" else "Главное меню PILIGRIM MD", reply_markup=main_menu_for(update, lang))
         return
     if msg in ("❌ Отмена", "❌ Anulare"):
         was_trip = context.user_data.get("adding_trip") and user_id == ADMIN_ID
         clear_drafts(context)
-        await update.message.reply_text("Acțiune anulată." if lang == "ro" else "Действие отменено.", reply_markup=admin_menu() if was_trip else user_menu(lang))
+        await update.message.reply_text("Acțiune anulată." if lang == "ro" else "Действие отменено.", reply_markup=admin_menu() if was_trip else main_menu_for(update, lang))
         return
     if msg in ("🇷🇴 Română", "🇷🇺 Русский"):
         await change_language(update, context)
@@ -1064,12 +1113,45 @@ async def news_loop(bot):
             await asyncio.sleep(60)
 
 
+async def configure_telegram_menu(bot):
+    """Clear public command lists, keep owner-only commands, show a first-open description."""
+    owner_commands = [
+        BotCommand("admin", "Панель администратора"),
+        BotCommand("start", "Главное меню"),
+        BotCommand("ask", "Задать вопрос"),
+        BotCommand("subscribe", "Уведомления о поездках"),
+        BotCommand("unsubscribe", "Отключить уведомления"),
+    ]
+    descriptions = {
+        "": "Добро пожаловать в PILIGRIM MD! 🌍 Желаем вам прекрасного дня и ярких путешествий. Нажмите «Старт», чтобы выбрать поездку или задать вопрос.",
+        "ru": "Добро пожаловать в PILIGRIM MD! 🌍 Желаем вам прекрасного дня и ярких путешествий. Нажмите «Старт», чтобы выбрать поездку или задать вопрос.",
+        "ro": "Bine ați venit la PILIGRIM MD! 🌍 Vă dorim o zi minunată și călătorii frumoase. Apăsați «Start» pentru excursii și întrebări.",
+        "en": "Welcome to PILIGRIM MD! 🌍 Wishing you a wonderful day and memorable travels. Press Start to browse trips or ask a question.",
+    }
+    for language_code in descriptions:
+        for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
+            await bot.delete_my_commands(scope=scope, language_code=language_code)
+        await bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(ADMIN_ID), language_code=language_code)
+        await bot.set_my_description(descriptions[language_code], language_code=language_code)
+    # Telegram has no hidden MenuButton type; with an empty public command list
+    # supported clients hide the native menu (or show their own empty control).
+    await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    await bot.set_chat_menu_button(chat_id=ADMIN_ID, menu_button=MenuButtonCommands())
+    public_commands = await bot.get_my_commands(scope=BotCommandScopeDefault())
+    owner_visible = await bot.get_my_commands(scope=BotCommandScopeChat(ADMIN_ID))
+    logger.info("Telegram menu configured: public commands=%d, owner commands=%d", len(public_commands), len(owner_visible))
+
+
 async def booking_start(application):
     global _booking_task, _booking_lock, _portal_task, _news_task
     _booking_lock = asyncio.Lock()
     _news_task = asyncio.create_task(news_loop(application.bot))
     _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
+    try:
+        await configure_telegram_menu(application.bot)
+    except Exception as exc:
+        logger.warning("Telegram menu configuration failed (%s); existing bot functions remain active", type(exc).__name__)
 
 
 async def booking_stop(application):
@@ -1130,6 +1212,7 @@ def main():
     application.add_handler(CommandHandler("subscribe", news_prompt))
     application.add_handler(CommandHandler("unsubscribe", news_cancel))
     application.add_handler(CallbackQueryHandler(news_answer, pattern=r"^(news_(ru|ro)_.+|stopnews_(ru|ro))$"))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, greet_on_first_interaction), group=-1)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ask", ask_command))
     application.add_handler(CommandHandler("admin", admin_panel))
