@@ -39,6 +39,27 @@ TEXT = {
 }
 
 
+# Verified public navigation only; never reads a user's private account or token.
+GUIDE = {
+ "ru": {
+  "install": "Откройте сайт PILIGRIM MD в браузере телефона и нажмите «Установка приложения». Там есть ссылка и QR-код. На телефоне подтвердите установку, если браузер её предложит. Это бесплатно.",
+  "ticket": "Электронный билет доступен после подтверждения вашей поездки администрацией. Войдите в свой профиль PILIGRIM MD, откройте подтверждённую поездку и нажмите «Скачать билет PDF». Для поезда или самолёта при посадке также нужен билет перевозчика. Данные личной заявки в Telegram не запрашиваются.",
+  "profile": "Откройте «Регистрация / Мой профиль», войдите через ChatGPT, заполните профиль и дождитесь подтверждения. Затем выберите поездку и отправьте заявку. Статус заявки проверяйте в личном кабинете."
+ },
+ "ro": {
+  "install": "Deschideți site-ul PILIGRIM MD în browserul telefonului și apăsați «Instalare aplicație». Veți găsi linkul și codul QR. Confirmați instalarea dacă browserul o oferă. Instalarea este gratuită.",
+  "ticket": "Biletul electronic este disponibil după confirmarea excursiei de către administrație. Intrați în profilul PILIGRIM MD, deschideți excursia confirmată și apăsați «Descarcă biletul PDF». Pentru tren sau avion este necesar și biletul operatorului la îmbarcare. Nu transmiteți datele cererii personale în chat.",
+  "profile": "Deschideți «Înregistrare / Profilul meu», autentificați-vă prin ChatGPT, completați profilul și așteptați confirmarea. Apoi alegeți excursia și trimiteți cererea. Verificați starea cererii în contul personal."
+ },
+ "en": {
+  "install": "Open the PILIGRIM MD website in your phone browser and tap “Install app”. The page has a link and QR code. Confirm installation if your browser offers it. Installation is free.",
+  "ticket": "Your electronic ticket is available after the administrator confirms your trip. Sign in to your PILIGRIM MD profile, open the confirmed trip, and select “Download PDF ticket”. A carrier-issued ticket is also required when boarding a train or plane. Do not send private booking details in Telegram.",
+  "profile": "Open “Register / My profile”, sign in with ChatGPT, complete your profile, and wait for approval. Then choose a trip and submit your request. Check the request status in your personal account."
+ }
+}
+
+
+
 def normalized(value):
     return "".join("".join(d for d in unicodedata.normalize("NFKD", c) if not unicodedata.combining(d)) if "LATIN" in unicodedata.name(c, "") else c for c in str(value or "").lower()).replace("ё", "е")
 
@@ -57,7 +78,7 @@ def language(question, fallback="ru"):
         return "ru"
     if re.search("[ăâîșşțţ]", question.lower()) or has(q, r"\b(cand|unde|cat|cate|costa|pret|plecare|excursii|excursie|locuri|rezervare|cum|care|maine|buna|bilet|multumesc|astazi)\b"):
         return "ro"
-    if has(q, r"\b(what|when|where|how|much|cost|price|trip|trips|tour|tours|seats|available|please|hello|hi|thanks|booking|book|tomorrow|today|next|weekend|english|can|is|are|travel|do|does)\b"):
+    if has(q, r"\b(what|when|where|how|much|cost|price|trip|trips|tour|tours|seats|available|please|hello|hi|thanks|booking|book|install|installation|application|app|download|ticket|deposit|advance|tomorrow|today|next|weekend|english|can|is|are|travel|do|does)\b"):
         return "en"
     return fallback if fallback in TEXT else "ru"
 
@@ -325,18 +346,23 @@ def answer(question, lang="ru", prior_ids=(), today=None, trips_loader=current_t
     if has(q, r"\b(парол[а-я]*|токен[а-я]*|secret|password|token|api key|админ[а-я]*|admin[istra-z]*|date personale|personal data|паспортн[а-я]*|список туристов|список пассажиров)\b",
            r"(мои|моих|моя|мою|моей|мой|наши|наша|нашу|наш|my|mea|meu|mele)\s+(брон[а-я]*|заявк[а-я]*|мест[а-я]*|оплат[а-я]*|booking|reservation|seat|payment|rezervare|cerere|loc|plata)",
            r"(номер моего места|мой номер места|seat number|numarul locului)"):
-        return Answer(labels["private"] + suffix)
+        return Answer(labels["private"] + f"\n\n{BASE}/?profile=1&lang={lang}" + suffix)
     if has(q, r"^(спасибо|благодарю|thanks|thank you|multumesc|mersi)[!. ]*$"):
         return Answer({"ru":"Пожалуйста! Обращайтесь.","ro":"Cu plăcere!","en":"You're welcome!"}[lang])
     if has(q, r"\b(контакт[а-я]*|телефон[а-я]*|позвонить|номер телефона|contacte?|phone|telefon|suna|whatsapp|viber|telegram|instagram|facebook)\b"):
         return Answer(contact(lang))
     if has(q, r"^(привет|здравствуй[а-я]*|добрый (день|вечер)|hello|hi|salut|buna( ziua)?)[!. ]*$"):
         return Answer(labels["greeting"])
+    # General navigation guidance (no personal data access).
+    if has(q, r"(установ[а-я]*|скача[а-я]*|загруз[а-я]*).*приложен|приложен[а-я]*.*(установ|ссылк|qr)|\binstall[a-z]*.*\b(app|application)\b|\b(app|application)\b.*install|\b(instal[a-z]*|descarc[a-z]*).*aplicati|aplicati.*instal"):
+        return Answer(GUIDE[lang]["install"] + f"\n\n{BASE}/?install=1&lang={lang}" + suffix)
+    if has(q, r"(электронн[а-я]*|скача[а-я]*|получи[а-я]*|pdf).*билет|билет[а-я]*.*(pdf|скача|электрон|где)|\b(electronic|pdf|download|find|save).*ticket|ticket.*\b(pdf|download|electronic)\b|\bbilet[a-z]*.*(electronic|pdf|descarc)|\b(electronic|pdf|descarc[a-z]*).*bilet"):
+        return Answer(GUIDE[lang]["ticket"] + f"\n\n{BASE}/?profile=1&lang={lang}" + suffix)
     # Use current site rules, not separate legal interpretations.
     category = None
     if has(q, r"отмен[а-я]*|возврат[а-я]*|верн[а-я]*.*деньг|аннулир|cancel|refund|anular|ramburs|restitui"):
         category = (7, 8, 9)
-    elif has(q, r"выбрат[а-я]* место|назнача[а-я]* мест|как.*назнач[а-я]*.*мест[а-я]*|как.*выб[а-я]*.*мест[а-я]*|seat assignment|choose.*seat|aleg.*loc|atribu.*loc"):
+    elif has(q, r"выбрат[а-я]* место|назнача[а-я]* мест|как.*назнач[а-я]*.*мест[а-я]*|как.*выб[а-я]*.*мест[а-я]*|измен[а-я]*.*мест[а-я]*|помен[а-я]*.*мест[а-я]*|seat assignment|choose.*seat|chang[eing]+.*seat|aleg.*loc|atribu.*loc|schimb.*loc"):
         category = (6,)
     elif has(q, r"зарегистр|регистрац|заброниров|брониров|как.*заявк|register|registration|how.*book|rezerva|inregistr|cerere"):
         category = (1,)
@@ -344,13 +370,14 @@ def answer(question, lang="ru", prior_ids=(), today=None, trips_loader=current_t
         category = (3,)
     elif has(q, r"правил[а-я]*|условия|права турист|rules|terms|reguli|conditii|drepturi"):
         category = (0, 2, 10)
-    elif has(q, r"оплат[а-я]*|предоплат|payment|pay\b|plata|achit|avans"):
+    elif has(q, r"оплат[а-я]*|предоплат|аванс|задаток|взнос|deposit|payment|pay\b|plata|achit|avans|acont"):
         category = (1, 2)
     if category:
         try:
             sections = rules_loader(lang)
             lines = [sections[i][0] + "\n" + sections[i][1] for i in category]
-            return Answer(("\n\n".join(lines))[:2900] + f"\n\n{labels['rules']}: {BASE}/rules?lang={lang}" + suffix)
+            navigation = ("\n\n" + GUIDE[lang]["profile"] + f"\n{BASE}/?profile=1&lang={lang}") if category == (1,) else ""
+            return Answer(("\n\n".join(lines))[:2800] + f"\n\n{labels['rules']}: {BASE}/rules?lang={lang}" + navigation + suffix)
         except Exception:
             return Answer(labels["unavailable"]+f"\n{labels['rules']}: {BASE}/rules?lang={lang}"+suffix)
 

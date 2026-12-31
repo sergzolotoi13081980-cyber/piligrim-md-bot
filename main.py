@@ -134,18 +134,15 @@ def call_menu(lang="ru"):
             callback_data="show_company_contact",
         )
     ]
-    invite = os.getenv("PILIGRIM_SITE_URL", "").strip()
-    if re.fullmatch(
-        r"https://piligrim-md\.ratedabode64\.chatgpt\.site/invite#[0-9a-f]{64}",
-        invite,
-    ):
-        buttons.append(
-            InlineKeyboardButton(
-                "🌐 Site-ul nostru" if ro else "🌐 Наш сайт",
-                url=invite,
-            )
-        )
-    return InlineKeyboardMarkup([buttons])
+    # The published site is public. Do not require an invite token to navigate.
+    buttons.append(InlineKeyboardButton(
+        "🌐 Site-ul nostru" if ro else "🌐 Наш сайт",
+        url=SITE_BASE + ("/?lang=ro" if ro else "/?lang=ru"),
+    ))
+    return InlineKeyboardMarkup([buttons, [InlineKeyboardButton(
+        "📲 Instalează aplicația" if ro else "📲 Установка приложения",
+        url=SITE_BASE + ("/?install=1&lang=ro" if ro else "/?install=1&lang=ru"),
+    )]])
 
 async def show_company_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1388,8 +1385,6 @@ async def booking_decision(update, context):
 
 # -------------------- ЗАПУСК --------------------
 def main():
-    if len(call_menu().inline_keyboard[0]) < 2:
-        logger.warning("Проверьте PILIGRIM_SITE_URL в Render. Кнопка сайта скрыта.")
     Thread(target=run_web, daemon=True).start()
     application = (Application.builder().token(TOKEN)
                    .post_init(booking_start).post_shutdown(booking_stop).build())
