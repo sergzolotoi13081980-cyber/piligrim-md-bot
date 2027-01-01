@@ -1530,11 +1530,13 @@ async def deliver_draft_notice(bot):
     date = str(item.get("date") or "")[:10]
     price = str(item.get("price") or "0")[:30]
     currency = item.get("currency") if item.get("currency") in ("MDL", "EUR", "USD", "RON") else ""
-    caption = f"Новый черновик PILIGRIM MD №{trip_id}\n{title}\nДата: {date}\nСтоимость: {price} {currency}\nНужно решить вопрос аванса. Поездка пока скрыта."
+    finalized = item.get("published") is True or item.get("archived") is True
+    status = "На момент отправки поездка уже опубликована." if item.get("published") is True else "На момент отправки поездка в корзине." if item.get("archived") is True else "Нужно решить вопрос аванса. Поездка пока скрыта."
+    caption = f"Новый черновик PILIGRIM MD №{trip_id}\n{title}\nДата: {date}\nСтоимость: {price} {currency}\n{status}"
     try:
         await bot.send_message(chat_id=ADMIN_ID, text=caption,
-                               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Утвердить условия аванса", url=f"{SITE_BASE}/admin?advance={trip_id}")]]),
-                               disable_web_page_preview=True, protect_content=True)
+                               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Открыть кабинет" if finalized else "Утвердить условия аванса", url=f"{SITE_BASE}/admin" if finalized else f"{SITE_BASE}/admin?advance={trip_id}")]]),
+                               disable_notification=False, disable_web_page_preview=True, protect_content=True)
     except Exception:
         await draft_notice_rpc("finish", id=trip_id, lease=lease, delivered=False)
         raise
@@ -1542,11 +1544,67 @@ async def deliver_draft_notice(bot):
     return True
 
 
+async def owner_event_rpc(op, **payload):
+    secret = os.getenv("STAFF_BOT_AUTH_SECRET", "")
+    if os.getenv("STAFF_TRIP_DRAFT_ENABLED") != "1" or not re.fullmatch(r"[0-9a-f]{64}", secret):
+        return None
+    if op not in ("claim", "finish"):
+        raise ValueError("invalid owner event operation")
+
+    def run():
+        req = Request(SITE_BASE + "/api/internal/staff-owner-event",
+                      data=json.dumps({"op": op, **payload}).encode(),
+                      method="POST", headers={"X-Piligrim-Staff-Bot": secret,
+                                              "Content-Type": "application/json"})
+        with build_opener(NoRedirect()).open(req, timeout=8) as response:
+            return json.loads(response.read(4096))
+    return await asyncio.to_thread(run)
+
+
+async def deliver_owner_event(bot):
+    row = await owner_event_rpc("claim")
+    if not isinstance(row, dict):
+        return False
+    event, lease, trip_id, kind = (row.get(k) for k in ("event", "lease", "tripId", "kind"))
+    labels = {
+        "published": "Поездка опубликована", "hidden": "Поездка снята с публикации",
+        "updated": "Изменены данные поездки", "archived": "Поездка перенесена в корзину",
+        "restored": "Поездка восстановлена", "run_closed": "Операционный учёт поездки закрыт",
+        "run_opened": "Операционный учёт поездки открыт", "accounting_closed": "Финансовый учёт поездки закрыт",
+        "advance_set": "Утверждены условия аванса",
+    }
+    if (not isinstance(event, str) or not re.fullmatch(r"[0-9]{13}-[a-f0-9-]{36}", event)
+            or not isinstance(lease, str) or not re.fullmatch(r"[a-f0-9-]{36}", lease)
+            or type(trip_id) is not int or trip_id <= 0 or kind not in labels):
+        raise ValueError("invalid owner event")
+    actor = row.get("actor") if row.get("actor") in ("Сергей Иванович", "Ирина Мироник", "Редактор") else "Администрация"
+    title = str(row.get("title") or "Поездка")[:180]
+    date = str(row.get("date") or "")[:10]
+    lines = [f"PILIGRIM MD · {labels[kind]}", f"Поездка №{trip_id}: {title}", f"Дата: {date}", f"Действие: {actor}"]
+    if kind == "advance_set" and type(row.get("advance")) is int and row["advance"] >= 0:
+        currency = row.get("advanceCurrency", "")
+        if currency in ("MDL", "EUR", "USD", "RON"):
+            lines.append("Без аванса" if row["advance"] == 0 else f"Аванс: {Decimal(row['advance']) / 100:.2f} {currency}")
+    buttons = [[InlineKeyboardButton("Открыть рабочий кабинет", url=f"{SITE_BASE}/admin")]]
+    if kind == "published":
+        buttons.append([InlineKeyboardButton("Посмотреть поездку", url=f"{SITE_BASE}/?trip={trip_id}&lang=ru")])
+    try:
+        await bot.send_message(chat_id=ADMIN_ID, text="\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons),
+                               disable_notification=False, disable_web_page_preview=True, protect_content=True)
+    except Exception:
+        await owner_event_rpc("finish", event=event, lease=lease, delivered=False)
+        raise
+    await owner_event_rpc("finish", event=event, lease=lease, delivered=True)
+    logger.info("Owner operations notice delivered: trip=%s kind=%s", trip_id, kind)
+    return True
+
+
 async def draft_notice_loop(bot):
     while True:
         try:
             sent = await deliver_draft_notice(bot)
-            await asyncio.sleep(2 if sent else 15)
+            event_sent = await deliver_owner_event(bot)
+            await asyncio.sleep(2 if sent or event_sent else 15)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
