@@ -734,7 +734,10 @@ def trip_card(trip, lang):
     except ValueError:
         pass
     time = str(trip.get("departure_time") or "")[:5]
-    header = [f"✈️ {title}"]
+    walking = (trip.get("extra") or {}).get("vehicle") == "walk"
+    header = [f"🚶 {title}" if walking else f"✈️ {title}"]
+    if walking:
+        header.append("Tur pietonal · fără transport" if ro else "Пешая прогулка · без транспорта")
     for value, label in (
         (trip.get("country"), "🌍 Țara" if ro else "🌍 Страна"),
         (trip_value(trip, "route", lang) or trip.get("route"), "🗺 Traseu" if ro else "🗺 Маршрут"),
@@ -1063,16 +1066,17 @@ def booking_text(item):
     if t.get("price") is not None:
         amount = Decimal(str(t["total"])) if "total" in t else Decimal(str(t["price"])) * item["passengers"]
         total = f"\n💰 Итого: {amount:.2f} {t.get('currency') or 'MDL'}"
+    walking = item.get("vehicle") == "walk"
     if t.get("personal"):
-        total += f" · скидка на одно место {t['personal']}%"
-    seating = ticket_info(item) if item.get("vehicle") in ("train","plane") else "Номера мест: " + ", ".join(map(str, item.get("numbers") or []))
+        total += f" · скидка на {'одного участника' if walking else 'одно место'} {t['personal']}%"
+    seating = ticket_info(item) if item.get("vehicle") in ("train","plane") else ("Номера участников (пешая прогулка, без транспорта): " if walking else "Номера мест: ") + ", ".join(map(str, item.get("numbers") or []))
     return (
         f"📩 Заявка с сайта №{item['id']}\n"
         f"🌍 {str(t['title'])[:300]}\n"
         f"📅 {date} {time}\n"
         f"👤 {item['customer_name']} ({item['language'].upper()})\n"
         f"📞 {item['phone']}\n"
-        f"👥 Мест: {item['passengers']}{total}\n\n"
+        f"👥 {'Участников' if walking else 'Мест'}: {item['passengers']}{total}\n\n"
         f"{seating}\n"
         "Сообщите клиенту решение по телефону."
     )
@@ -1133,11 +1137,14 @@ async def send_receipt(bot):
         when += "\n" + vehicle
     if len((data.get("numbers") or [])) == 1:
         label = "Loc alocat automat" if ro else "Ваше место"
+    if data.get("vehicle") == "walk":
+        when += "\n" + ("Tur pietonal · fără transport" if ro else "Пешая прогулка · без транспорта")
+        label = "Numerele participanților (doar pentru evidență)" if ro else "Номера участников (только для учёта)"
     text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{label}: № {seats}\n{state}"
     if data.get("vehicle") in ("train", "plane"):
         text = f"PILIGRIM MD · № {data['id']}\n{title}\n{when}\n{ticket_info(data, ro)}\n{state}"
     if t.get("personal"):
-        label = "Reducere pentru un loc" if ro else "Скидка на одно место"
+        label = ("Reducere pentru un participant" if ro else "Скидка на одного участника") if data.get("vehicle") == "walk" else ("Reducere pentru un loc" if ro else "Скидка на одно место")
         text += f"\n{label} · {t['personal']}% · {t['total']} {t.get('currency') or 'MDL'} " + ("în total" if ro else "итого")
     channel = "failed"
     if data.get("chat"):
@@ -1589,7 +1596,7 @@ def staff_notice(item):
         seats = item.get("passengers")
         text = f"Новая заявка PILIGRIM MD №{ref}\n{title}\n{date}"
         if type(seats) is int and 1 <= seats <= 999:
-            text += f"\nПассажиров: {seats}"
+            text += f"\nЧеловек: {seats}"
         callback = f"staff_book_confirm_{ref}" if item.get("status") == "new" and item.get("actionable") is True else None
         url = BOOKING_PANEL
     elif kind in ("profile", "route") and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", ref):
