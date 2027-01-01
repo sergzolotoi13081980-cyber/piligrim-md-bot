@@ -1419,8 +1419,12 @@ async def staff_bind_start(update,context):
             result=await staff_bind_claim(token,chat_id)
         code=result.get("code","") if isinstance(result,dict) else ""
         if re.fullmatch(r"[0-9a-f]{8}",code) and await staff_gate(binding=True):
-            await msg.reply_text("Введите этот одноразовый код в рабочем кабинете PILIGRIM MD: "+code+
-                                 ". Код действует до окончания срока ссылки. Не передавайте его другим людям. Рабочие права в Telegram ещё не подключены.",protect_content=True)
+            # The code is in the URL fragment, not a query parameter. The authenticated operator
+            # must still complete the existing server-side second proof; a forwarded link cannot grant rights.
+            confirm_url="https://piligrim-md.ratedabode64.chatgpt.site/admin#staff-code="+code
+            await msg.reply_text("Нажмите кнопку, чтобы подтвердить подключение в вашем рабочем кабинете PILIGRIM MD. Если Telegram открыл встроенный браузер, выберите «Открыть в браузере» и используйте аккаунт Ирины. Резервный код: "+code+
+                                 ". Не передавайте ссылку или код другим людям.",protect_content=True,
+                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Подтвердить подключение",url=confirm_url)]]))
             return
     except Exception:
         pass # No token, code, chat or user information in logs.
