@@ -1401,6 +1401,19 @@ async def staff_bind_claim(token,chat):
         return await asyncio.to_thread(run)
 
 
+async def staff_bind_resume(chat):
+    # Renew only a prior site-issued and already claimed challenge for this exact linked private chat.
+    if type(chat) is not int or chat<=0 or chat==ADMIN_ID:
+        return None
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client=create_client(SUPABASE_URL,SUPABASE_KEY)
+        return _booking_client.rpc("piligrim_staff_resume",{"payload":{"chat":chat,"ownerChat":ADMIN_ID}}).execute().data
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
 async def staff_bind_start(update,context):
     chat=getattr(update,"effective_chat",None)
     user=getattr(update,"effective_user",None)
@@ -1409,14 +1422,15 @@ async def staff_bind_start(update,context):
     if getattr(chat,"type",None)!="private" or type(chat_id) is not int or chat_id<=0 or chat_id==ADMIN_ID or getattr(user,"id",None)!=chat_id or getattr(msg,"chat_id",None)!=chat_id:
         return
     token=context.args[0][6:] if len(context.args)==1 else ""
-    if not re.fullmatch(r"[a-f0-9]{48}",token):
+    resume=token=="resume"
+    if not resume and not re.fullmatch(r"[a-f0-9]{48}",token):
         await msg.reply_text("Ссылка недействительна. Создайте новую в рабочем кабинете.",protect_content=True)
         return
     try:
         if not await staff_gate(binding=True):
             result=None
         else:
-            result=await staff_bind_claim(token,chat_id)
+            result=await staff_bind_resume(chat_id) if resume else await staff_bind_claim(token,chat_id)
         code=result.get("code","") if isinstance(result,dict) else ""
         if re.fullmatch(r"[0-9a-f]{8}",code) and await staff_gate(binding=True):
             # The code is in the URL fragment, not a query parameter. The authenticated operator
