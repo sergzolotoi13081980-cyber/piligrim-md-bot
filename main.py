@@ -1475,6 +1475,7 @@ async def configure_telegram_menu(bot):
 # are unchanged. The operator gate uses the authoritative Site R2 grant every time.
 STAFF_GATE_URL = "https://piligrim-md.ratedabode64.chatgpt.site/api/internal/staff-bot-status"
 _staff_task = None
+_draft_notice_task = None
 
 
 async def staff_gate(binding=False,drafts=False):
@@ -1499,6 +1500,58 @@ async def staff_gate(binding=False,drafts=False):
     except Exception:
         # Missing site gate, network error, malformed response: deny. No secret/PII logs.
         return False
+
+
+async def draft_notice_rpc(op, **payload):
+    secret = os.getenv("STAFF_BOT_AUTH_SECRET", "")
+    if os.getenv("STAFF_TRIP_DRAFT_ENABLED") != "1" or not re.fullmatch(r"[0-9a-f]{64}", secret):
+        return None
+    if op not in ("claim", "finish"):
+        raise ValueError("invalid draft notice operation")
+
+    def run():
+        req = Request(SITE_BASE + "/api/internal/staff-draft-notice",
+                      data=json.dumps({"op": op, **payload}).encode(),
+                      method="POST", headers={"X-Piligrim-Staff-Bot": secret,
+                                              "Content-Type": "application/json"})
+        with build_opener(NoRedirect()).open(req, timeout=8) as response:
+            return json.loads(response.read(4096))
+    return await asyncio.to_thread(run)
+
+
+async def deliver_draft_notice(bot):
+    item = await draft_notice_rpc("claim")
+    if not isinstance(item, dict):
+        return False
+    trip_id, lease = item.get("id"), item.get("lease")
+    if type(trip_id) is not int or trip_id <= 0 or not isinstance(lease, str) or not re.fullmatch(r"[a-f0-9-]{36}", lease):
+        raise ValueError("invalid draft notice")
+    title = str(item.get("title") or "Поездка")[:180]
+    date = str(item.get("date") or "")[:10]
+    price = str(item.get("price") or "0")[:30]
+    currency = item.get("currency") if item.get("currency") in ("MDL", "EUR", "USD", "RON") else ""
+    caption = f"Новый черновик PILIGRIM MD №{trip_id}\n{title}\nДата: {date}\nСтоимость: {price} {currency}\nНужно решить вопрос аванса. Поездка пока скрыта."
+    try:
+        await bot.send_message(chat_id=ADMIN_ID, text=caption,
+                               reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Утвердить условия аванса", url=f"{SITE_BASE}/admin?advance={trip_id}")]]),
+                               disable_web_page_preview=True, protect_content=True)
+    except Exception:
+        await draft_notice_rpc("finish", id=trip_id, lease=lease, delivered=False)
+        raise
+    await draft_notice_rpc("finish", id=trip_id, lease=lease, delivered=True)
+    return True
+
+
+async def draft_notice_loop(bot):
+    while True:
+        try:
+            sent = await deliver_draft_notice(bot)
+            await asyncio.sleep(2 if sent else 15)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Draft notification unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(60)
 
 
 async def staff_rpc(op, **payload):
@@ -1703,13 +1756,15 @@ async def staff_decision(update, context):
 
 
 async def booking_start(application):
-    global _booking_task, _booking_lock, _portal_task, _news_task, _staff_task
+    global _booking_task, _booking_lock, _portal_task, _news_task, _staff_task, _draft_notice_task
     _booking_lock = asyncio.Lock()
     _news_task = asyncio.create_task(news_loop(application.bot))
     _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
     if os.getenv("STAFF_BOT_ENABLED") == "1":
         _staff_task = asyncio.create_task(staff_notice_loop(application.bot))
+    if os.getenv("STAFF_TRIP_DRAFT_ENABLED") == "1":
+        _draft_notice_task = asyncio.create_task(draft_notice_loop(application.bot))
     try:
         await configure_telegram_menu(application.bot)
     except Exception as exc:
@@ -1717,6 +1772,9 @@ async def booking_start(application):
 
 
 async def booking_stop(application):
+    if _draft_notice_task:
+        _draft_notice_task.cancel()
+        await asyncio.gather(_draft_notice_task, return_exceptions=True)
     if _staff_task:
         _staff_task.cancel()
         await asyncio.gather(_staff_task, return_exceptions=True)
