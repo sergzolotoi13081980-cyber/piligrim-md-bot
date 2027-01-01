@@ -12,6 +12,9 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from urllib.request import Request, build_opener
+from urllib.error import HTTPError
+from uuid import uuid4
+from staff_trip_draft import FIELDS as STAFF_TRIP_FIELDS, parse_field as parse_staff_trip, validate_trip as validate_staff_trip, summary as staff_trip_summary
 
 from flask import Flask
 from supabase import create_client
@@ -80,7 +83,7 @@ def is_owner_chat(update):
             update.effective_chat.id == ADMIN_ID and update.effective_user.id == ADMIN_ID)
 
 
-def user_menu(lang="ru", owner=False):
+def user_menu(lang="ru", owner=False, staff_draft=False):
     # Customers keep the same four compact rows, with no administrator entry.
     if lang == "ro":
         rows = [
@@ -98,6 +101,8 @@ def user_menu(lang="ru", owner=False):
             ["🌐 Соцсети", "🇷🇴 Română", ASK_BUTTON["en"]],
         ]
         rows[1].append("🔐 Админ" if owner else "🔔 Подписка")
+    if staff_draft and not owner:
+        rows.append(["➕ Добавить поездку"])
     return keyboard(rows)
 
 
@@ -161,6 +166,7 @@ def clear_community(context):
 def clear_drafts(context):
     clear_trip(context)
     clear_community(context)
+    context.user_data.pop('staff_trip_draft',None)
     for key in ('assistant_lang', 'assistant_trip_ids'):
         context.user_data.pop(key, None)
 
@@ -190,7 +196,7 @@ async def send_welcome(update, context, with_call=True, with_logo=True):
     greeting = welcome_text(lang, now)
     if not is_owner_chat(update):
         greeting += ("\n\n🔔 Abonare: primiți automat excursiile noi." if lang == "ro" else "\n\n🔔 Подписка: получайте новые поездки автоматически.")
-    menu = main_menu_for(update, lang)
+    menu = await staff_trip_main_menu(update,lang)
     sent_logo = False
     if with_logo and LOGO_PATH.is_file():
         try:
@@ -210,7 +216,7 @@ async def send_welcome(update, context, with_call=True, with_logo=True):
 async def greet_on_first_interaction(update, context):
     # Opening an existing chat produces no Telegram Bot API event.
     # The first new message of the local day refreshes the keyboard and greeting.
-    if update.effective_chat.type != "private" or context.user_data.get("adding_trip") or context.user_data.get("community_step"):
+    if update.effective_chat.type != "private" or context.user_data.get("adding_trip") or context.user_data.get("staff_trip_draft") or context.user_data.get("community_step"):
         return
     if update.message.text in ("🇷🇴 Română", "🇷🇺 Русский"):
         return  # The language handler sends the greeting itself.
@@ -468,6 +474,107 @@ async def handle_rating_and_moderation(update, context):
     except Exception:
         logger.info("Не удалось уведомить автора заявки %s", submission_id)
 
+# Operator only: separate create-hidden-draft flow. Never use owner save_trip or direct table writes.
+STAFF_DRAFT_URL=SITE_BASE.rstrip("/")+"/api/internal/staff-trip-draft"
+STAFF_SAVE_BUTTON="✅ Сохранить черновик"
+STAFF_RETRY_BUTTON="🔁 Повторить сохранение"
+async def staff_trip_authorized(update):
+    if os.getenv("STAFF_TRIP_DRAFT_ENABLED")!="1":return None
+    chat=getattr(update,"effective_chat",None);user=getattr(update,"effective_user",None);msg=getattr(update,"message",None)
+    cid=getattr(chat,"id",None)
+    if getattr(chat,"type",None)!="private" or type(cid) is not int or cid<=0 or cid==ADMIN_ID or getattr(user,"id",None)!=cid or getattr(msg,"chat_id",None)!=cid:return None
+    try:
+        if await staff_gate(drafts=True) and await staff_rpc("authorize",chat=cid) is True and await staff_gate(drafts=True):return cid
+    except Exception:pass
+    return None
+
+async def staff_trip_main_menu(update,lang):
+    if is_owner_chat(update):return main_menu_for(update,lang)
+    return user_menu(lang,staff_draft=bool(await staff_trip_authorized(update)))
+
+def staff_trip_menu():
+    return keyboard([["➕ Добавить поездку"],["🏠 Главное меню"]])
+
+async def ask_staff_trip(update,context):
+    state=context.user_data["staff_trip_draft"]
+    step=state["step"];key,question=STAFF_TRIP_FIELDS[step]
+    if key=="currency":menu=currency_menu()
+    elif key=="vehicle":menu=keyboard([["Автобус","Микроавтобус"],["Поезд","Самолёт"],["Уточняется"],["❌ Отмена","🏠 Главное меню"]])
+    else:menu=trip_form_menu()
+    await update.message.reply_text(question,reply_markup=menu)
+
+async def start_staff_trip(update,context):
+    if not await staff_trip_authorized(update):
+        await update.message.reply_text("Доступ запрещён.");return
+    clear_drafts(context)
+    context.user_data["staff_trip_draft"]={"step":0,"trip":{},"request":str(uuid4())}
+    await update.message.reply_text("Создание скрытого черновика поездки. Публикация и аванс остаются в действующем рабочем кабинете.")
+    await ask_staff_trip(update,context)
+
+async def submit_staff_trip(chat,request,trip):
+    secret=os.getenv("STAFF_BOT_AUTH_SECRET","")
+    if not re.fullmatch(r"[0-9a-f]{64}",secret):return None
+    def run():
+        raw=json.dumps({"chat":chat,"ownerChat":ADMIN_ID,"request":request,"confirmed":True,"trip":trip},ensure_ascii=False).encode()
+        req=Request(STAFF_DRAFT_URL,method="POST",data=raw,headers={"X-Piligrim-Staff-Bot":secret,"Content-Type":"application/json","Accept":"application/json"})
+        try:
+            with build_opener(NoRedirect()).open(req,timeout=18) as res:
+                data=res.read(4097)
+                if len(data)>4096:return None
+                v=json.loads(data)
+                if isinstance(v,dict) and type(v.get("id")) is int and v["id"]>0 and v.get("status") in ("draft","existing"):
+                    return {"id":v["id"],"status":v["status"],"replayed":v.get("replayed") is True}
+        except HTTPError as exc:
+            try:
+                v=json.loads(exc.read(4097))
+                if exc.code==409 and v.get("error")=="duplicateExisting":return {"error":"duplicateExisting"}
+                if exc.code==403:return {"error":"denied"}
+            except Exception:pass
+        except Exception:pass
+        return None
+    return await asyncio.to_thread(run)
+
+async def handle_staff_trip(update,context,msg):
+    chat=await staff_trip_authorized(update)
+    if not chat:
+        state=context.user_data.pop("staff_trip_draft",None)
+        text="Рабочий доступ недоступен. Новая попытка не отправлена."+(" Если предыдущее сохранение прошло, черновик останется в рабочем кабинете." if state and state.get("attempted") else "")
+        await update.message.reply_text(text,reply_markup=main_menu_for(update,lang_of(context)))
+        return
+    state=context.user_data.get("staff_trip_draft")
+    if not state:return
+    if state["step"]>=len(STAFF_TRIP_FIELDS):
+        if msg not in (STAFF_SAVE_BUTTON,STAFF_RETRY_BUTTON):
+            await update.message.reply_text("Нажмите «Сохранить черновик» или «Отмена».",reply_markup=keyboard([[STAFF_SAVE_BUTTON],["❌ Отмена"]]))
+            return
+        try:trip=validate_staff_trip(state["trip"])
+        except ValueError:
+            context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Проверьте дату и данные. Начните оформление заново.",reply_markup=staff_trip_menu());return
+        # Recheck immediately before sending; server also rechecks R2 and actual DB binding.
+        chat=await staff_trip_authorized(update)
+        if not chat:
+            context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Доступ отозван или недоступен.");return
+        state["attempted"]=True
+        result=await submit_staff_trip(chat,state["request"],trip)
+        if not result:
+            await update.message.reply_text("Сохранение не подтверждено. Повторите тем же запросом: повтор не создаст вторую поездку.",reply_markup=keyboard([[STAFF_RETRY_BUTTON],["❌ Отмена"]]))
+            return
+        if result.get("error")=="duplicateExisting":
+            context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Такая поездка уже существует. Проверьте черновики в рабочем кабинете сайта.",reply_markup=staff_trip_menu());return
+        if result.get("error")=="denied":
+            context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Рабочий доступ недоступен.");return
+        context.user_data.pop("staff_trip_draft",None)
+        text=("Этот черновик уже существует" if result["replayed"] or result["status"]=="existing" else "✅ Скрытый черновик сохранён")+" · № "+str(result["id"])+". Публикация из Telegram не выполнялась. Владелец утверждает аванс в рабочем кабинете."
+        await update.message.reply_text(text,reply_markup=await staff_trip_main_menu(update,lang_of(context)))
+        return
+    key,_=STAFF_TRIP_FIELDS[state["step"]]
+    try:state["trip"][key]=parse_staff_trip(key,msg,state["trip"])
+    except ValueError as e:await update.message.reply_text(str(e));return
+    state["step"]+=1
+    if state["step"]==len(STAFF_TRIP_FIELDS):
+        await update.message.reply_text(staff_trip_summary(state["trip"]),reply_markup=keyboard([[STAFF_SAVE_BUTTON],["❌ Отмена"]]))
+    else:await ask_staff_trip(update,context)
+
 # -------------------- ДОБАВЛЕНИЕ ПОЕЗДКИ --------------------
 def start_add_trip(context):
     clear_drafts(context)
@@ -522,6 +629,10 @@ async def save_trip(update, context):
     await update.message.reply_text("✅ Поездка успешно добавлена и опубликована!", reply_markup=admin_menu())
 
 async def handle_photo(update, context):
+    if context.user_data.get("staff_trip_draft"):
+        if await staff_trip_authorized(update):await update.message.reply_text("Фото добавьте в рабочем кабинете после сохранения черновика. Продолжите ввод данных.")
+        else:context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Рабочий доступ недоступен.")
+        return
     if context.user_data.get("community_step") == "media":
         await handle_community_media(update, context)
         return
@@ -530,6 +641,10 @@ async def handle_photo(update, context):
         await save_trip(update, context)
 
 async def handle_video(update, context):
+    if context.user_data.get("staff_trip_draft"):
+        if await staff_trip_authorized(update):await update.message.reply_text("Видео можно добавить в рабочем кабинете после сохранения черновика.")
+        else:context.user_data.pop("staff_trip_draft",None);await update.message.reply_text("Рабочий доступ недоступен.")
+        return
     await handle_community_media(update, context)
 
 async def handle_trip_text(update, context, msg):
@@ -800,7 +915,10 @@ async def ask_command(update, context):
 # -------------------- ОБРАБОТКА ТЕКСТА --------------------
 async def admin_panel(update, context):
     if not is_owner_chat(update):
-        await update.message.reply_text("Доступ запрещён.")
+        if await staff_trip_authorized(update):
+            clear_drafts(context)
+            await update.message.reply_text("Рабочий кабинет PILIGRIM MD · только создание черновика",reply_markup=staff_trip_menu())
+        else:await update.message.reply_text("Доступ запрещён.")
         return
     clear_drafts(context)
     await update.message.reply_text("Панель администратора PILIGRIM MD", reply_markup=admin_menu())
@@ -812,12 +930,17 @@ async def handle_text(update, context):
     lang = lang_of(context)
     if msg in ("🏠 Главное меню", "🏠 Meniul principal"):
         clear_drafts(context)
-        await update.message.reply_text("Meniul principal PILIGRIM MD" if lang == "ro" else "Главное меню PILIGRIM MD", reply_markup=main_menu_for(update, lang))
+        await update.message.reply_text("Meniul principal PILIGRIM MD" if lang == "ro" else "Главное меню PILIGRIM MD", reply_markup=await staff_trip_main_menu(update, lang))
         return
     if msg in ("❌ Отмена", "❌ Anulare"):
         was_trip = context.user_data.get("adding_trip") and user_id == ADMIN_ID
+        staff_pending=context.user_data.get("staff_trip_draft",{}).get("attempted")
         clear_drafts(context)
-        await update.message.reply_text("Acțiune anulată." if lang == "ro" else "Действие отменено.", reply_markup=admin_menu() if was_trip else main_menu_for(update, lang))
+        cancel_text=("Диалог отменён. Если предыдущий запрос уже сохранён, черновик останется в кабинете." if staff_pending else "Acțiune anulată." if lang == "ro" else "Действие отменено.")
+        await update.message.reply_text(cancel_text, reply_markup=admin_menu() if was_trip else await staff_trip_main_menu(update, lang))
+        return
+    if context.user_data.get('staff_trip_draft'):
+        await handle_staff_trip(update,context,msg)
         return
     if msg in ("🇷🇴 Română", "🇷🇺 Русский"):
         await change_language(update, context)
@@ -833,7 +956,7 @@ async def handle_text(update, context):
         return
     if msg == "➕ Добавить поездку":
         if user_id != ADMIN_ID:
-            await update.message.reply_text("Доступ запрещён.")
+            await start_staff_trip(update,context)
             return
         start_add_trip(context)
         await ask_trip_question(update, context)
@@ -1347,9 +1470,9 @@ STAFF_GATE_URL = "https://piligrim-md.ratedabode64.chatgpt.site/api/internal/sta
 _staff_task = None
 
 
-async def staff_gate(binding=False):
+async def staff_gate(binding=False,drafts=False):
     secret = os.getenv("STAFF_BOT_AUTH_SECRET", "")
-    if os.getenv("STAFF_BINDING_ENABLED" if binding else "STAFF_BOT_ENABLED") != "1" or not re.fullmatch(r"[0-9a-f]{64}", secret):
+    if (drafts and os.getenv("STAFF_TRIP_DRAFT_ENABLED")!="1") or os.getenv("STAFF_BINDING_ENABLED" if binding else "STAFF_BOT_ENABLED") != "1" or not re.fullmatch(r"[0-9a-f]{64}", secret):
         return False
 
     def run():
@@ -1362,7 +1485,7 @@ async def staff_gate(binding=False):
             if len(raw) > 4096:
                 return False
             data = json.loads(raw)
-            return isinstance(data, dict) and data.get("operatorAllowed") is True and (not binding or data.get("bindingEnabled") is True)
+            return isinstance(data, dict) and data.get("operatorAllowed") is True and (not binding or data.get("bindingEnabled") is True) and (not drafts or data.get("tripDraftEnabled") is True)
 
     try:
         return await asyncio.to_thread(run)
