@@ -1,4 +1,5 @@
 import asyncio
+import json
 from decimal import Decimal
 import os
 import re
@@ -222,6 +223,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     clear_drafts(context)
     context.user_data.setdefault("lang", "ru")
+    if context.args and context.args[0].startswith("staff_"):
+        await staff_bind_start(update,context)
+        return
     if context.args and context.args[0].startswith("seat_"):
         if update.effective_chat.type != "private":
             return
@@ -1097,7 +1101,18 @@ async def deliver_portal(bot):
     data, key = event["data"], event["id"]
     url = "https://piligrim-md.ratedabode64.chatgpt.site/admin"
     rows = []
-    if event["kind"] == "profile":
+    if event["kind"] == "profile" and data.get("staffTest") is True:
+        try:
+            expiry=datetime.fromisoformat(str(data.get("testExpires","")).replace("Z","+00:00"))
+            if expiry.tzinfo is None or expiry<=datetime.now(timezone.utc):
+                await portal_rpc("sent",event=key)
+                return True
+        except (ValueError,TypeError):
+            await portal_rpc("sent",event=key)
+            return True
+        lines=["ТЕСТОВАЯ РЕГИСТРАЦИЯ PILIGRIM MD","Служебная проверка двух рабочих Telegram. Реального туриста и брони нет; в счётчик клиентов не входит.","ТЕСТ № "+key]
+        rows.append([InlineKeyboardButton("Подтвердить ТЕСТ",callback_data="portal_approve_"+key)])
+    elif event["kind"] == "profile":
         lines = [
             "Новая регистрация PILIGRIM MD",
             f"{data['first']} {data['last']}", data["phone"], data.get("email", ""),
@@ -1147,7 +1162,8 @@ async def portal_decision(update, context):
     except Exception:
         await query.answer("Проверьте статус на сайте.", show_alert=True)
         return
-    result = "Профиль подтверждён" if op == "approve" else "Регистрация отклонена"
+    is_test=str(getattr(query.message,"text","")).startswith("ТЕСТОВАЯ РЕГИСТРАЦИЯ PILIGRIM MD")
+    result = ("ТЕСТ подтверждён; клиент не зарегистрирован" if is_test else "Профиль подтверждён") if op == "approve" else "Регистрация отклонена"
     if not ok:
         result = "Заявка уже обработана или заменена"
     await query.answer(result)
@@ -1325,12 +1341,227 @@ async def configure_telegram_menu(bot):
     logger.info("Telegram menu configured: public commands=%d, owner commands=%d", len(public_commands), len(owner_visible))
 
 
+# Separate prospective operator queue. Owner notifications and original callbacks
+# are unchanged. The operator gate uses the authoritative Site R2 grant every time.
+STAFF_GATE_URL = "https://piligrim-md.ratedabode64.chatgpt.site/api/internal/staff-bot-status"
+_staff_task = None
+
+
+async def staff_gate(binding=False):
+    secret = os.getenv("STAFF_BOT_AUTH_SECRET", "")
+    if os.getenv("STAFF_BINDING_ENABLED" if binding else "STAFF_BOT_ENABLED") != "1" or not re.fullmatch(r"[0-9a-f]{64}", secret):
+        return False
+
+    def run():
+        request = Request(STAFF_GATE_URL, method="POST", data=b"",
+                          headers={"X-Piligrim-Staff-Bot": secret, "Accept": "application/json"})
+        with build_opener(NoRedirect()).open(request, timeout=5) as response:
+            if response.status != 200:
+                return False
+            raw = response.read(4097)
+            if len(raw) > 4096:
+                return False
+            data = json.loads(raw)
+            return isinstance(data, dict) and data.get("operatorAllowed") is True and (not binding or data.get("bindingEnabled") is True)
+
+    try:
+        return await asyncio.to_thread(run)
+    except Exception:
+        # Missing site gate, network error, malformed response: deny. No secret/PII logs.
+        return False
+
+
+async def staff_rpc(op, **payload):
+    # Only this explicitly enumerated RPC surface is ever used.
+    if op not in ("claim", "authorize", "finish", "booking_confirm", "portal_approve"):
+        raise ValueError("invalid staff operation")
+
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc(
+            "piligrim_staff_telegram", {"op": op, "payload": {**payload, "ownerChat": ADMIN_ID}}
+        ).execute().data
+
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+async def staff_bind_claim(token,chat):
+    # Binding can be completed while the independent notice queue is paused.
+    if not re.fullmatch(r"[0-9a-f]{48}",token) or type(chat) is not int or chat<=0 or chat==ADMIN_ID:
+        return None
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client=create_client(SUPABASE_URL,SUPABASE_KEY)
+        return _booking_client.rpc("piligrim_staff_binding",{"op":"claim","payload":{"token":token,"chat":chat,"ownerChat":ADMIN_ID}}).execute().data
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+async def staff_bind_start(update,context):
+    chat=getattr(update,"effective_chat",None)
+    user=getattr(update,"effective_user",None)
+    msg=getattr(update,"message",None)
+    chat_id=getattr(chat,"id",None)
+    if getattr(chat,"type",None)!="private" or type(chat_id) is not int or chat_id<=0 or chat_id==ADMIN_ID or getattr(user,"id",None)!=chat_id or getattr(msg,"chat_id",None)!=chat_id:
+        return
+    token=context.args[0][6:] if len(context.args)==1 else ""
+    if not re.fullmatch(r"[a-f0-9]{48}",token):
+        await msg.reply_text("Ссылка недействительна. Создайте новую в рабочем кабинете.",protect_content=True)
+        return
+    try:
+        if not await staff_gate(binding=True):
+            result=None
+        else:
+            result=await staff_bind_claim(token,chat_id)
+        code=result.get("code","") if isinstance(result,dict) else ""
+        if re.fullmatch(r"[0-9a-f]{8}",code) and await staff_gate(binding=True):
+            await msg.reply_text("Введите этот одноразовый код в рабочем кабинете PILIGRIM MD: "+code+
+                                 ". Код действует до окончания срока ссылки. Не передавайте его другим людям. Рабочие права в Telegram ещё не подключены.",protect_content=True)
+            return
+    except Exception:
+        pass # No token, code, chat or user information in logs.
+    await msg.reply_text("Не удалось подтвердить связь. Убедитесь, что это ваш связанный Telegram; создайте новую ссылку в рабочем кабинете.",protect_content=True)
+
+
+def staff_private_chat(update):
+    query = getattr(update, "callback_query", None)
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(query, "from_user", None)
+    message = getattr(query, "message", None)
+    chat_id = getattr(chat, "id", None)
+    if (getattr(chat, "type", None) != "private" or not isinstance(chat_id, int) or
+            chat_id <= 0 or chat_id == ADMIN_ID or getattr(user, "id", None) != chat_id or
+            getattr(message, "chat_id", None) != chat_id):
+        return None
+    return chat_id
+
+
+def staff_notice(item):
+    kind, ref = item.get("kind"), str(item.get("ref", ""))
+    if kind == "booking" and re.fullmatch(r"[1-9][0-9]{0,18}", ref):
+        title = str(item.get("title") or "Поездка")[:180]
+        date = str(item.get("date") or "")[:10]
+        seats = item.get("passengers")
+        text = f"Новая заявка PILIGRIM MD №{ref}\n{title}\n{date}"
+        if type(seats) is int and 1 <= seats <= 999:
+            text += f"\nПассажиров: {seats}"
+        callback = f"staff_book_confirm_{ref}" if item.get("status") == "new" and item.get("actionable") is True else None
+        url = BOOKING_PANEL
+    elif kind in ("profile", "route") and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", ref):
+        text = ("ТЕСТОВАЯ РЕГИСТРАЦИЯ PILIGRIM MD · ТЕСТ № "+ref if item.get("test") is True else "Новая регистрация PILIGRIM MD" if kind == "profile" else
+                "Новое предложение маршрута PILIGRIM MD")
+        callback = f"staff_portal_approve_{ref}" if kind == "profile" and item.get("status") == "pending" and item.get("actionable") is True else None
+        url = "https://piligrim-md.ratedabode64.chatgpt.site/admin" + ("#members" if kind == "profile" else "#routeInbox")
+    else:
+        raise ValueError("invalid staff notice")
+    text += "\nПодробности доступны только в защищённом рабочем кабинете."
+    if item.get("status") in ("confirmed", "approved", "test_approved"):
+        text += "\nУже подтверждено."
+    elif item.get("status") in ("cancelled", "rejected"):
+        text += "\nЗаявка уже обработана. Смотрите статус в кабинете."
+    rows = []
+    if callback:
+        rows.append([InlineKeyboardButton("Подтвердить ТЕСТ" if item.get("test") is True else "Подтвердить", callback_data=callback)])
+    rows.append([InlineKeyboardButton("Открыть рабочий кабинет", url=url)])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def deliver_staff_notice(bot):
+    if not await staff_gate():
+        return False
+    item = await staff_rpc("claim")
+    if not isinstance(item, dict):
+        return False
+    chat = item.get("chat")
+    if type(chat) is not int or chat <= 0 or chat == ADMIN_ID:
+        return False
+    # Revocation/rebinding may occur while a record is leased. Fresh checks
+    # immediately before transmission, never cached authorization.
+    if not await staff_gate() or await staff_rpc("authorize", chat=chat) is not True:
+        return False
+    text, keyboard = staff_notice(item)
+    try:
+        await bot.send_message(chat_id=chat, text=text, reply_markup=keyboard,
+                               disable_web_page_preview=True, protect_content=True)
+    except Exception:
+        # Independent operator outbox; owner notices are never blocked or retried here.
+        if await staff_gate():
+            await staff_rpc("finish", chat=chat, kind=item["kind"], ref=item["ref"],
+                            lease=item["lease"], delivered=False)
+        raise
+    if await staff_gate():
+        await staff_rpc("finish", chat=chat, kind=item["kind"], ref=item["ref"],
+                        lease=item["lease"], delivered=True)
+    return True
+
+
+async def staff_notice_loop(bot):
+    while True:
+        try:
+            sent = await deliver_staff_notice(bot)
+            await asyncio.sleep(2 if sent else 15)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Staff notification unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(60)
+
+
+async def staff_decision(update, context):
+    query = update.callback_query
+    chat = staff_private_chat(update)
+    if chat is None:
+        await query.answer("Доступ запрещён.", show_alert=True)
+        return
+    data = getattr(query, "data", "") or ""
+    booking = re.fullmatch(r"staff_book_confirm_([1-9][0-9]{0,18})", data)
+    registration = re.fullmatch(r"staff_portal_approve_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})", data)
+    if not booking and not registration:
+        await query.answer("Действие недоступно.", show_alert=True)
+        return
+    # The SQL action independently validates the same currently linked operator
+    # and claimed event. No cancellation/rejection/edits can route here.
+    try:
+        if not await staff_gate() or await staff_rpc("authorize", chat=chat) is not True or not await staff_gate():
+            await query.answer("Доступ недоступен или отозван.", show_alert=True)
+            return
+        if booking:
+            result = await staff_rpc("booking_confirm", chat=chat, id=int(booking.group(1)))
+            if isinstance(result, dict) and result.get("status") == "confirmed":
+                message = "Заявка подтверждена." if result.get("changed") else "Заявка уже подтверждена."
+            elif result == "depositRequired" or isinstance(result, dict) and result.get("error") == "depositRequired":
+                await query.answer("Сначала учтите фактически внесённый аванс в кабинете сайта.", show_alert=True)
+                return
+            else:
+                await query.answer("Не подтверждено. Проверьте текущий статус в кабинете.", show_alert=True)
+                return
+        else:
+            result = await staff_rpc("portal_approve", chat=chat, event=registration.group(1))
+            if result is not True:
+                await query.answer("Заявка уже обработана или недоступна. Проверьте кабинет.", show_alert=True)
+                return
+            message = "ТЕСТ подтверждён; клиент не зарегистрирован." if str(getattr(query.message,"text","")).startswith("ТЕСТОВАЯ РЕГИСТРАЦИЯ PILIGRIM MD") else "Регистрация подтверждена."
+        await query.answer(message)
+        await query.edit_message_text(message, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Открыть рабочий кабинет", url=BOOKING_PANEL if booking else
+                                  "https://piligrim-md.ratedabode64.chatgpt.site/admin#members")]
+        ]), disable_web_page_preview=True)
+    except Exception:
+        await query.answer("Не удалось проверить статус. Откройте защищённый кабинет сайта.", show_alert=True)
+
+
 async def booking_start(application):
-    global _booking_task, _booking_lock, _portal_task, _news_task
+    global _booking_task, _booking_lock, _portal_task, _news_task, _staff_task
     _booking_lock = asyncio.Lock()
     _news_task = asyncio.create_task(news_loop(application.bot))
     _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
+    if os.getenv("STAFF_BOT_ENABLED") == "1":
+        _staff_task = asyncio.create_task(staff_notice_loop(application.bot))
     try:
         await configure_telegram_menu(application.bot)
     except Exception as exc:
@@ -1338,6 +1569,9 @@ async def booking_start(application):
 
 
 async def booking_stop(application):
+    if _staff_task:
+        _staff_task.cancel()
+        await asyncio.gather(_staff_task, return_exceptions=True)
     if _news_task:
         _news_task.cancel()
         await asyncio.gather(_news_task, return_exceptions=True)
@@ -1390,6 +1624,7 @@ def main():
                    .post_init(booking_start).post_shutdown(booking_stop).build())
     application.add_handler(CallbackQueryHandler(portal_decision, pattern=r"^portal_(approve|reject)_[a-f0-9-]{36}$"))
     application.add_handler(CallbackQueryHandler(booking_decision, pattern=r"^book_(confirm|reject)_\d+$"))
+    application.add_handler(CallbackQueryHandler(staff_decision, pattern=r"^staff_(book_confirm_[1-9][0-9]{0,18}|portal_approve_[a-f0-9-]{36})$"))
     application.add_handler(CommandHandler("subscribe", news_prompt))
     application.add_handler(CommandHandler("unsubscribe", news_cancel))
     application.add_handler(CallbackQueryHandler(news_answer, pattern=r"^(news_(ru|ro)_.+|stopnews_(ru|ro))$"))
@@ -1403,7 +1638,7 @@ def main():
     application.add_handler(MessageHandler(filters.VIDEO, handle_video))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     logger.info("PILIGRIM MD bot is starting; public website assistant enabled (RU/RO/EN).")
-    application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    application.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
