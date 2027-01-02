@@ -1,4 +1,6 @@
 import asyncio
+import concurrent.futures
+import hmac
 import json
 from decimal import Decimal
 import os
@@ -9,14 +11,17 @@ from pathlib import Path
 from threading import Thread
 from functools import partial
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError
 from uuid import uuid4
+from tourist_telegram_auth import tourist_auth_start
 from staff_trip_draft import FIELDS as STAFF_TRIP_FIELDS, parse_field as parse_staff_trip, validate_trip as validate_staff_trip, summary as staff_trip_summary
 
-from flask import Flask
+from flask import Flask, request, jsonify
+from flask import request as flask_request
+from trip_change_delivery import run_due, NotAttempted, DefinitiveRefusal
 from supabase import create_client
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton,
                       BotCommand, BotCommandScopeDefault, BotCommandScopeAllPrivateChats,
@@ -226,6 +231,9 @@ async def greet_on_first_interaction(update, context):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
+        return
+    if context.args and context.args[0].startswith("auth_"):
+        await tourist_auth_start(update, context)
         return
     clear_drafts(context)
     context.user_data.setdefault("lang", "ru")
@@ -1032,6 +1040,59 @@ _booking_task = None
 _booking_client = None
 
 
+_change_loop = None
+_change_bot = None
+
+async def trip_change_rpc(op, **payload):
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc("piligrim_trip_change_delivery", {"op":op,"p":payload}).execute().data
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+async def change_email(address, text):
+    # Existing SMTP infrastructure only if already configured; no new service or fee.
+    if not all(os.getenv("SMTP_"+k) for k in ("USER","PASSWORD","HOST","FROM")):
+        raise NotAttempted()
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+    def send():
+        msg=EmailMessage()
+        msg["From"]=os.environ["SMTP_FROM"];msg["To"]=address
+        msg["Subject"]="PILIGRIM MD · Important trip update"
+        msg.set_content(text)
+        port=int(os.getenv("SMTP_PORT","465"))
+        cls=smtplib.SMTP_SSL if port==465 else smtplib.SMTP
+        opts={"context":ssl.create_default_context()} if port==465 else {}
+        try:
+            with cls(os.environ["SMTP_HOST"],port,timeout=15,**opts) as smtp:
+                if port!=465:smtp.starttls(context=ssl.create_default_context())
+                smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
+                refused=smtp.send_message(msg,to_addrs=[address])
+                if refused:raise DefinitiveRefusal()
+        except smtplib.SMTPRecipientsRefused:
+            raise DefinitiveRefusal() from None
+    await asyncio.to_thread(send)
+
+@web.route("/internal/trip-changes/run",methods=["POST"])
+def trigger_trip_changes():
+    secret=os.getenv("TRIP_CHANGE_TRIGGER_SECRET","")
+    supplied=request.headers.get("x-piligrim-change-trigger","")
+    if os.getenv("TRIP_CHANGE_ENABLED")!="1" or not re.fullmatch(r"[0-9a-f]{64}",secret) or not hmac.compare_digest(secret,supplied):
+        return jsonify({"error":"unavailable"}),403,{"Cache-Control":"no-store"}
+    if _change_loop is None or _change_bot is None or not _change_loop.is_running():
+        return jsonify({"status":"pending"}),503,{"Cache-Control":"no-store"}
+    # Schedule real due work only, even if caller times out. SQL locks prevent duplicate attempts.
+    future=asyncio.run_coroutine_threadsafe(run_due(trip_change_rpc,_change_bot,change_email),_change_loop)
+    try:
+        result=future.result(timeout=20)
+        return jsonify(result),200,{"Cache-Control":"no-store"}
+    except Exception:
+        return jsonify({"status":"pending_or_unknown"}),503,{"Cache-Control":"no-store"}
+
 async def booking_rpc(op, **payload):
     # Последовательный доступ к отдельному клиенту из фонового потока.
     def run():
@@ -1181,6 +1242,7 @@ def club_message(item):
 async def booking_loop(bot):
     next_club = 0
     next_check = 0
+    next_changes = 0
     while True:
         now = asyncio.get_running_loop().time()
         if now >= next_check:
@@ -1193,6 +1255,10 @@ async def booking_loop(bot):
         try:
             sent = await deliver_booking(bot)
             delivered = await send_receipt(bot)
+            if os.getenv("TRIP_CHANGE_ENABLED")=="1" and now>=next_changes:
+                next_changes=now+30
+                try: await run_due(trip_change_rpc,bot,change_email,limit=15,timeout=10)
+                except Exception: logging.warning("Trip-change delivery pending; no personal data logged")
             if now >= next_club:
                 next_club = now + 65
                 item = await booking_rpc("alert")
@@ -1813,9 +1879,244 @@ async def staff_decision(update, context):
         await query.answer("Не удалось проверить статус. Откройте защищённый кабинет сайта.", show_alert=True)
 
 
+# Tourist reminders are a separate bounded due job, not periodic keepalive.
+# No new polling process, no messages unless both the scoped trigger and paused SQL
+# configuration have been explicitly enabled.
+_reminder_application = None
+_reminder_loop = None
+_reminder_lock = None
+REMINDER_MAX_BATCH = 100
+
+_REMINDER_TEXT = {
+    "ru": {
+        "heading": "PILIGRIM MD · Напоминаем о завтрашней поездке",
+        "date": "Дата", "time": "Отправление (время Кишинёва)", "meeting": "Место сбора",
+        "arrival": "Просим прибыть за 15 минут", "punctual": "Отправление состоится строго в указанное время. Если транспорт уже отправился, присоединиться не получится.",
+        "cabinet": "Ваш подтверждённый билет и актуальные условия — в личном кабинете:"
+    },
+    "ro": {
+        "heading": "PILIGRIM MD · Vă reamintim de excursia de mâine",
+        "date": "Data", "time": "Plecarea (ora Chișinăului)", "meeting": "Locul întâlnirii",
+        "arrival": "Vă rugăm să ajungeți cu 15 minute înainte", "punctual": "Plecarea are loc strict la ora indicată. Dacă mijlocul de transport a plecat deja, nu vă mai puteți alătura excursiei.",
+        "cabinet": "Biletul confirmat și condițiile actuale se află în contul dvs.:"
+    },
+    "en": {
+        "heading": "PILIGRIM MD · Reminder about tomorrow’s trip",
+        "date": "Date", "time": "Departure (Chișinău time)", "meeting": "Meeting point",
+        "arrival": "Please arrive 15 minutes early", "punctual": "Departure will take place exactly at the stated time. If the vehicle has already departed, you will not be able to join the trip.",
+        "cabinet": "Your confirmed ticket and current trip details are in your account:"
+    }
+}
+
+
+def reminder_message(item, trip):
+    # Never reconstruct a meeting point from the description, photos or prices.
+    # Published catalogue contains an owner-entered structured meeting field.
+    if not isinstance(item, dict) or not isinstance(trip, dict):
+        return None
+    if (item.get("tripId") != trip.get("id") or item.get("date") != trip.get("departure_date")
+            or item.get("titleRu") != trip.get("title_ru") or trip.get("is_published") is False
+            or item.get("channel") != "telegram" or item.get("language") not in _REMINDER_TEXT):
+        return None
+    meeting = (trip.get("extra") or {}).get("meeting") if isinstance(trip.get("extra"), dict) else None
+    if not isinstance(meeting, str) or not meeting.strip() or len(meeting) > 500:
+        return None
+    # Do not accidentally include financial information from malformed fields.
+    if re.search(r"(?:\b\d+(?:[.,]\d+)?\s*(?:MDL|EUR|RON|USD|лей|леев|евро)\b|\b(?:цена|оплата|price|preț|plată)\b)", meeting, flags=re.I):
+        return None
+    if any(ord(c) < 32 and c not in "\t\n\r" for c in meeting):
+        return None
+    meeting = " ".join(meeting.split())
+    # An explicit placeholder is not an authoritative meeting point.
+    if re.fullmatch(r"(?i)[\s.\-–—?]*(?:tbd|tba|to be announced|to be confirmed|unknown|уточняется|будет сообщено|не указано|неизвестно|se va anunța|de confirmat|necunoscut)[\s.\-–—?]*", meeting):
+        return None
+    try:
+        departure_date = datetime.strptime(item["date"], "%Y-%m-%d").date()
+        sql_time = datetime.strptime(str(item["time"]), "%H:%M:%S").time() if len(str(item["time"])) == 8 else datetime.strptime(str(item["time"]), "%H:%M").time()
+        public_time_raw = str(trip.get("departure_time") or "")
+        public_time = datetime.strptime(public_time_raw, "%H:%M:%S").time() if len(public_time_raw) == 8 else datetime.strptime(public_time_raw, "%H:%M").time()
+    except (ValueError, TypeError, KeyError):
+        return None
+    if sql_time != public_time:
+        return None
+    if item["language"] == "ro" and item.get("title") != trip.get("title_ro"):
+        return None
+    title = item.get("title")
+    if item["language"] == "en":
+        # EN only if already explicitly stored by the booking source, not inferred.
+        title = trip.get("extra", {}).get("title_en") or title
+    if not isinstance(title, str) or not title.strip() or len(title) > 180:
+        return None
+    if re.search(r"\b\d+(?:[.,]\d+)?\s*(?:MDL|EUR|RON|USD|лей|леев|евро)\b", title, flags=re.I):
+        return None
+    title = " ".join(title.split())
+    fmt = lambda t: t.strftime("%H:%M:%S" if t.second else "%H:%M")
+    arrival = datetime.combine(departure_date, sql_time) - timedelta(minutes=15)
+    arrival_text = fmt(arrival.time())
+    if arrival.date() != departure_date:
+        arrival_text = arrival.date().strftime("%d.%m.%Y") + " " + arrival_text
+    labels = _REMINDER_TEXT[item["language"]]
+    return "\n".join([
+        labels["heading"], title,
+        labels["date"] + ": " + departure_date.strftime("%d.%m.%Y"),
+        labels["time"] + ": " + fmt(sql_time),
+        labels["meeting"] + ": " + meeting,
+        labels["arrival"] + " (" + arrival_text + ").",
+        labels["punctual"], labels["cabinet"],
+        "https://piligrim-md.ratedabode64.chatgpt.site/?profile=1"
+    ])
+
+
+async def tourist_reminder_rpc(op, **payload):
+    if op not in ("claim", "reserve", "release", "finish", "status"):
+        raise ValueError("invalid reminder operation")
+
+    def run():
+        global _booking_client
+        if _booking_client is None:
+            _booking_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _booking_client.rpc(
+            "piligrim_tourist_reminder", {"op": op, "payload": payload}
+        ).execute().data
+
+    async with _booking_lock:
+        return await asyncio.to_thread(run)
+
+
+async def run_tourist_reminder_batch(bot):
+    counts = {"delivered": 0, "unknown": 0, "missingDetails": 0, "skipped": 0}
+    if os.getenv("TOURIST_REMINDERS_ENABLED") != "1" or _reminder_lock is None:
+        return {**counts, "disabled": True}
+    if _reminder_lock.locked():
+        return {**counts, "busy": True}
+    async with _reminder_lock:
+        # Obtain current exact published information; never use fallback DB catalogue.
+        try:
+            catalogue = await asyncio.to_thread(current_trips)
+            if not isinstance(catalogue, list):
+                raise ValueError("invalid catalogue")
+            keyed = {}
+            duplicates = set()
+            for trip in catalogue:
+                if isinstance(trip, dict) and type(trip.get("id")) is int:
+                    if trip["id"] in keyed:
+                        duplicates.add(trip["id"])
+                    keyed[trip["id"]] = trip
+            for tid in duplicates:
+                keyed.pop(tid, None)
+        except Exception:
+            return {**counts, "catalogueUnavailable": True}
+        deadline = asyncio.get_running_loop().time() + 75
+        for _ in range(REMINDER_MAX_BATCH):
+            if asyncio.get_running_loop().time() >= deadline:
+                counts["batchLimitReached"] = True
+                break
+            # Do not claim rows once feature is deactivated during a run.
+            if os.getenv("TOURIST_REMINDERS_ENABLED") != "1":
+                break
+            item = await tourist_reminder_rpc("claim")
+            if item is None:
+                break
+            if not isinstance(item, dict):
+                return {**counts, "invalidResponse": True}
+            bid, lease, chat = item.get("bookingId"), item.get("lease"), item.get("chat")
+            if type(bid) is not int or bid <= 0 or not isinstance(lease, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", lease):
+                return {**counts, "invalidResponse": True}
+            text = reminder_message(item, keyed.get(item.get("tripId")))
+            if text is None or type(chat) is not int or chat <= 0:
+                counts["missingDetails"] += 1
+                await tourist_reminder_rpc("release", bookingId=bid, lease=lease, reason="missing_meeting")
+                continue
+            # Re-read the exact structured point immediately before reserving. The
+            # initial catalogue can become stale during a large batch. Fail closed
+            # when the refresh fails, there are duplicates or any text changed.
+            try:
+                refreshed = await asyncio.to_thread(current_trips)
+                matching = [t for t in refreshed if isinstance(t, dict) and t.get("id") == item.get("tripId")] if isinstance(refreshed, list) else []
+                latest = reminder_message(item, matching[0]) if len(matching) == 1 else None
+            except Exception:
+                await tourist_reminder_rpc("release", bookingId=bid, lease=lease)
+                return {**counts, "catalogueUnavailable": True}
+            if latest is None or latest != text:
+                counts["missingDetails"] += 1
+                await tourist_reminder_rpc("release", bookingId=bid, lease=lease, reason="missing_meeting")
+                continue
+            # Atomic irreversible reservation AND final reauthorization. A lost
+            # reserve response must NEVER cause sending; unknown remains terminal.
+            if os.getenv("TOURIST_REMINDERS_ENABLED") != "1":
+                await tourist_reminder_rpc("release", bookingId=bid, lease=lease)
+                break
+            try:
+                result = await tourist_reminder_rpc("reserve", **item, meetingVerified=True)
+            except Exception:
+                counts["unknown"] += 1
+                continue
+            if not isinstance(result, dict) or result.get("reserved") is not True or any(result.get(k) != item.get(k) for k in ("bookingId","tripId","date","time","titleRu","title","language","channel","chat","lease")):
+                counts["skipped"] += 1
+                continue
+            # Do not use any fallback channel or auto retry even on network exception:
+            # Telegram may have accepted an apparently failed request.
+            outcome = "unknown"
+            try:
+                if os.getenv("TOURIST_REMINDERS_ENABLED") == "1":
+                    await asyncio.wait_for(bot.send_message(chat_id=chat,text=text,
+                        disable_web_page_preview=True,protect_content=True),timeout=15)
+                    outcome = "delivered"
+            except Exception:
+                pass
+            counts[outcome] += 1
+            try:
+                await tourist_reminder_rpc("finish", bookingId=bid, lease=lease, outcome=outcome)
+            except Exception:
+                # Terminal reservation remains; no resend on ack failure.
+                pass
+        else:
+            counts["batchLimitReached"] = True
+        try:
+            status = await tourist_reminder_rpc("status")
+            if isinstance(status, dict):
+                counts["status"] = {k:v for k,v in status.items() if k in ("due","eligible","missingData","missingMeeting","delivered","uncertain") and type(v) is int and v >= 0}
+            elif status is None:
+                counts["databasePausedOrOutsideWindow"] = True
+        except Exception:
+            pass
+        return counts
+
+
+def tourist_reminder_trigger():
+    """The one bounded scheduled job endpoint; no credentials in logs or response."""
+    secret = os.getenv("TOURIST_REMINDER_TRIGGER_SECRET", "")
+    supplied = flask_request.headers.get("X-Piligrim-Reminder-Trigger", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", secret) or not re.fullmatch(r"[0-9a-f]{64}", supplied) or not hmac.compare_digest(secret, supplied):
+        return {"error":"forbidden"},403,{"Cache-Control":"no-store"}
+    if os.getenv("TOURIST_REMINDERS_ENABLED") != "1":
+        return {"disabled":True},503,{"Cache-Control":"no-store"}
+    if _reminder_loop is None or _reminder_application is None or not _reminder_loop.is_running():
+        return {"error":"notReady"},503,{"Cache-Control":"no-store"}
+    try:
+        future = asyncio.run_coroutine_threadsafe(run_tourist_reminder_batch(_reminder_application.bot),_reminder_loop)
+        result = future.result(timeout=95)
+        if result.get("catalogueUnavailable") or result.get("invalidResponse"):
+            return result,503,{"Cache-Control":"no-store"}
+        return result,200,{"Cache-Control":"no-store"}
+    except concurrent.futures.TimeoutError:
+        # Actual job continues, DB at-most-once reservation protects next schedule.
+        return {"accepted":True},202,{"Cache-Control":"no-store"}
+    except Exception:
+        return {"error":"jobUnavailable"},503,{"Cache-Control":"no-store"}
+
+
+web.add_url_rule("/internal/tourist-reminders/run", "tourist_reminder_trigger", tourist_reminder_trigger, methods=["POST"])
+
 async def booking_start(application):
+    global _change_loop, _change_bot
+    _change_loop=asyncio.get_running_loop();_change_bot=application.bot
     global _booking_task, _booking_lock, _portal_task, _news_task, _staff_task, _draft_notice_task
+    global _reminder_application, _reminder_loop, _reminder_lock
     _booking_lock = asyncio.Lock()
+    _reminder_application = application
+    _reminder_loop = asyncio.get_running_loop()
+    _reminder_lock = asyncio.Lock()
     _news_task = asyncio.create_task(news_loop(application.bot))
     _portal_task = asyncio.create_task(portal_loop(application.bot))
     _booking_task = asyncio.create_task(booking_loop(application.bot))
@@ -1830,6 +2131,9 @@ async def booking_start(application):
 
 
 async def booking_stop(application):
+    global _reminder_application, _reminder_loop
+    _reminder_application = None
+    _reminder_loop = None
     if _draft_notice_task:
         _draft_notice_task.cancel()
         await asyncio.gather(_draft_notice_task, return_exceptions=True)
@@ -1906,3 +2210,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
